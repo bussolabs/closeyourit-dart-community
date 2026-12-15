@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:closeyourit/closeyourit.dart';
 import 'package:closeyourit/src/background_worker.dart';
+import 'package:closeyourit/src/payload_budget.dart';
 import 'package:closeyourit/src/stats.dart';
 import 'package:closeyourit/src/transport.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,6 +21,7 @@ class _Harness {
       client: MockClient((req) async {
         uris.add(req.url);
         headers.add(req.headers);
+        sizes.add(req.bodyBytes.length);
         bodies.add(jsonDecode(req.body));
         return http.Response('{"data":{}}', status);
       }),
@@ -35,6 +37,9 @@ class _Harness {
 
   final List<Uri> uris = [];
   final List<Map<String, String>> headers = [];
+
+  /// UTF-8 size of every request body, as it went on the wire.
+  final List<int> sizes = [];
   final List<dynamic> bodies = [];
   late final CloseYourItClient client;
 
@@ -119,6 +124,40 @@ void main() {
         ..captureException(err);
       await h.client.flush();
       expect(h.bodies.length, 1);
+      expect(h.client.stats.drops(DropReason.duplicate), 1);
+    });
+
+    test('thrown record → 1 event, no library error', () async {
+      final h = _Harness(options());
+      late Object caught;
+      late StackTrace trace;
+      try {
+        throw (404, 'not found');
+      } catch (e, st) {
+        caught = e;
+        trace = st;
+      }
+      h.client.captureException(caught, stackTrace: trace);
+      await h.client.flush();
+
+      expect(h.bodies.length, 1);
+      final values = (h.firstEvent['exception']! as Map)['values']! as List;
+      final exception = values.single as Map;
+      expect(exception['type'], caught.runtimeType.toString());
+      expect(exception['value'], contains('not found'));
+      expect(h.client.stats[StatKey.sent], 1);
+      expect(h.client.stats.drops(DropReason.duplicate), 0);
+    });
+
+    test('same record captured twice → not deduplicated, 2 sends', () async {
+      final h = _Harness(options());
+      const err = (code: 1, reason: 'dup');
+      h.client
+        ..captureException(err)
+        ..captureException(err);
+      await h.client.flush();
+      expect(h.bodies.length, 2);
+      expect(h.client.stats.drops(DropReason.duplicate), 0);
     });
 
     test('sampling: random above rate → dropped', () async {
@@ -567,6 +606,21 @@ void main() {
       expect(h.client.stats.drops(DropReason.beforeSendError), 2);
     });
 
+    test(
+        'a hook that adds a value JSON cannot encode to a log: the send is '
+        'skipped and counted as encodeFailed (CYDA-32)', () async {
+      Map<String, dynamic>? addSocket(Map<String, dynamic> p) =>
+          {...p, 'socket': Object()};
+
+      final h = _Harness(options(beforeSend: addSocket));
+      expect(() => h.client.log(LogLevel.info, 'a'), returnsNormally);
+      await h.client.flush();
+      expect(h.bodies, isEmpty);
+      expect(h.client.stats.drops(DropReason.encodeFailed), 1);
+      expect(h.client.stats[StatKey.failed], 1);
+      expect(h.client.stats[StatKey.sent], 0);
+    });
+
     test('a hook that modifies or drops without throwing → no beforeSendError',
         () async {
       Map<String, dynamic>? tagOrDrop(Map<String, dynamic> p) =>
@@ -955,6 +1009,207 @@ void main() {
       await client.flush();
     }, timeout: const Timeout(Duration(seconds: 10)));
   });
+
+  group('byte budget (CYDA-40)', () {
+    const budget = PayloadBudget.maxPayloadBytes;
+
+    Map<String, Object?> exceptionOf(Map<String, Object?> event) {
+      final exception = event['exception']! as Map<String, Object?>;
+      final values = exception['values']! as List<Object?>;
+      return values.single! as Map<String, Object?>;
+    }
+
+    test('a small error is sent unchanged, without the truncation mark',
+        () async {
+      final h = _Harness(options());
+      h.client.captureException(StateError('small'));
+      await h.client.flush();
+
+      expect(h.firstEvent.containsKey('truncated'), isFalse);
+      expect(exceptionOf(h.firstEvent)['value'], 'Bad state: small');
+    });
+
+    test('messages over the privacy limit are marked before transport',
+        () async {
+      final h = _Harness(options());
+      h.client.captureMessage('x' * 65537);
+      await h.client.flush();
+
+      expect(h.firstEvent['truncated'], isTrue);
+      expect(h.firstEvent['message'], {'formatted': '[FILTERED:scan_limit]'});
+    });
+
+    test('an error with a 3 MB text is reduced, marked and sent', () async {
+      final h = _Harness(options());
+      h.client.captureException(StateError('x' * (3 * 1024 * 1024)),
+          stackTrace: StackTrace.current);
+      await h.client.flush();
+
+      expect(h.sizes.single, lessThanOrEqualTo(budget));
+      expect(h.firstEvent['truncated'], isTrue);
+      expect(h.firstEvent['level'], 'error');
+      expect(h.firstEvent['event_id'], isNotEmpty);
+      expect(exceptionOf(h.firstEvent)['type'], 'StateError');
+      expect(exceptionOf(h.firstEvent)['value'], '[FILTERED:scan_limit]');
+      // The frames closest to the crash survive the huge text.
+      final stacktrace =
+          exceptionOf(h.firstEvent)['stacktrace']! as Map<String, Object?>;
+      expect(stacktrace['frames']! as List<Object?>, isNotEmpty);
+      expect(h.client.stats[StatKey.sent], 1);
+    });
+
+    test('a huge breadcrumb history loses its oldest entries first', () async {
+      final h = _Harness(options());
+      for (var i = 0; i < 100; i++) {
+        h.client.addBreadcrumb(message: '$i:${'b' * (10 * 1024)}');
+      }
+      h.client.captureException(StateError('boom'));
+      await h.client.flush();
+
+      expect(h.sizes.single, lessThanOrEqualTo(budget));
+      expect(h.firstEvent['truncated'], isTrue);
+      final container = h.firstEvent['breadcrumbs']! as Map<String, Object?>;
+      final crumbs = container['values']! as List<Object?>;
+      expect(crumbs.length, lessThan(100));
+      final newest = crumbs.last! as Map<String, Object?>;
+      expect(newest['message'], startsWith('99:'));
+      expect(exceptionOf(h.firstEvent)['type'], 'StateError');
+      expect(exceptionOf(h.firstEvent)['value'], 'Bad state: boom');
+    });
+
+    test('500 logs of 10 KB leave in several sends, none lost', () async {
+      final h = _Harness(options(logsBatchSize: 1000));
+      for (var i = 0; i < 500; i++) {
+        h.client.log(LogLevel.info, '$i:${'m' * (10 * 1024)}');
+      }
+      await h.client.flush();
+
+      expect(h.sizes.length, greaterThan(1));
+      for (final size in h.sizes) {
+        expect(size, lessThanOrEqualTo(budget));
+      }
+      final logs = h.bodies.expand((body) => body as List<Object?>).toList();
+      expect(logs, hasLength(500));
+    });
+
+    test('a 3 MB log is reduced, marked and sent with the others', () async {
+      final h = _Harness(options());
+      h.client
+        ..log(LogLevel.info, 'before')
+        ..log(LogLevel.info, 'm' * (3 * 1024 * 1024))
+        ..log(LogLevel.info, 'after');
+      await h.client.flush();
+
+      for (final size in h.sizes) {
+        expect(size, lessThanOrEqualTo(budget));
+      }
+      // Sends run concurrently: look the logs up by content, not by order.
+      final logs = h.bodies.expand((body) => body as List<Object?>).toList();
+      expect(logs, hasLength(3));
+      final messages = logs.map((log) => (log! as Map)['message']).toList();
+      expect(messages, containsAll(<Object?>['before', 'after']));
+      final marked = logs.where((log) => (log! as Map)['truncated'] == true);
+      expect(marked, hasLength(1));
+      expect(messages, contains('[FILTERED:scan_limit]'));
+    });
+
+    test('an oversized metric goes through the generic net', () async {
+      final h = _Harness(options());
+      await h.client.measure('L' * (3 * 1024 * 1024), () async => 1);
+      await h.client.flush();
+
+      expect(h.sizes.single, lessThanOrEqualTo(budget));
+      expect(h.firstEvent['truncated'], isTrue);
+      expect(h.firstEvent['kind'], 'slow_method');
+    });
+
+    test('offline, the saved copy is already reduced', () async {
+      final store = _MemoryStore();
+      final stats = Stats();
+      final offline = CloseYourItClient(
+        options(),
+        stats: stats,
+        store: store,
+        transport: Transport(
+          token: 'cyi_t',
+          stats: stats,
+          client: MockClient((req) async => throw Exception('offline')),
+        ),
+      );
+      offline.captureException(StateError('x' * (3 * 1024 * 1024)));
+      await offline.close();
+
+      final saved = store.readAll().single;
+      final savedBytes = utf8.encode(jsonEncode(saved.payload)).length;
+      expect(savedBytes, lessThanOrEqualTo(budget));
+      expect(saved.payload['truncated'], isTrue);
+      expect(exceptionOf(saved.payload)['value'], '[FILTERED:scan_limit]');
+
+      // Back online: the saved copy arrives instead of being dropped.
+      final sizes = await replayOnline(store);
+      expect(sizes.single, lessThanOrEqualTo(budget));
+      expect(store.readAll(), isEmpty);
+    });
+
+    test('a record saved oversized earlier is reduced on replay', () async {
+      final store = _MemoryStore();
+      final old = <String, Object?>{
+        'event_id': 'old',
+        'level': 'error',
+        'message': <String, Object?>{'formatted': 'x' * (3 * 1024 * 1024)},
+      };
+      store.add('old', uri: Uri.parse('https://x.test/e'), payload: old);
+
+      final sizes = await replayOnline(store);
+      expect(sizes.single, lessThanOrEqualTo(budget));
+      expect(store.readAll(), isEmpty);
+    });
+  });
+}
+
+/// Replays [store] through an online client; returns the body sizes sent.
+Future<List<int>> replayOnline(OfflineStore store) async {
+  final sizes = <int>[];
+  final stats = Stats();
+  final client = CloseYourItClient(
+    options(),
+    stats: stats,
+    store: store,
+    transport: Transport(
+      token: 'cyi_t',
+      stats: stats,
+      client: MockClient((req) async {
+        sizes.add(req.bodyBytes.length);
+        return http.Response('{"data":{}}', 202);
+      }),
+    ),
+  );
+  client.replayPending();
+  await client.close();
+  return sizes;
+}
+
+/// In-memory offline queue: keeps what the client persists, as it was given.
+class _MemoryStore implements OfflineStore {
+  final Map<String, PendingEvent> _pending = <String, PendingEvent>{};
+
+  @override
+  void add(String id,
+      {required Uri uri, required Map<String, Object?> payload}) {
+    _pending[id] = PendingEvent(id: id, uri: uri, payload: payload);
+  }
+
+  @override
+  bool remove(String id) {
+    _pending.remove(id);
+    return true;
+  }
+
+  @override
+  bool recordFailure(String id) => false;
+
+  @override
+  List<PendingEvent> readAll() => List.of(_pending.values);
 }
 
 /// HTTP client that accepts the request and never answers: it reproduces the server

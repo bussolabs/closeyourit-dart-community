@@ -50,6 +50,29 @@ void main() {
       expect(stats.drops(DropReason.timeout), 0);
     });
 
+    test(
+        'payload not encodable as JSON → null, encodeFailed reason, '
+        'network untouched, does NOT throw (CYDA-32)', () async {
+      final stats = Stats();
+      var calls = 0;
+      final debug = <String>[];
+      final t = Transport(
+        token: 'cyi_x',
+        stats: stats,
+        onDebug: debug.add,
+        client: MockClient((_) async {
+          calls++;
+          return http.Response('{"data":{}}', 202);
+        }),
+      );
+      expect(await t.send({'a': Object()}, uri: uri), isNull);
+      expect(calls, 0);
+      expect(stats.drops(DropReason.encodeFailed), 1);
+      expect(stats[StatKey.failed], 1);
+      expect(stats.drops(DropReason.network), 0);
+      expect(debug.single, startsWith('send skipped: payload not encodable'));
+    });
+
     test('timeout → null, stats.failed + timeout reason', () async {
       final stats = Stats();
       final t = Transport(
@@ -129,19 +152,22 @@ void main() {
         maxRedirects: 1,
         client: MockClient(
           (_) async => http.Response('', 302,
-              headers: {'location': 'https://x.it/again'}),
+              headers: {'location': 'https://closeyour.it/again'}),
         ),
       );
       expect(await t.send({}, uri: uri), 302);
     });
 
-    test('does NOT re-send the Bearer after a redirect to a different host',
+    test('a redirect to a different host stops the send: no request goes there',
         () async {
+      final stats = Stats();
+      final hits = <Uri>[];
       final headersByHost = <String, Map<String, String>>{};
       final t = Transport(
         token: 'cyi_secret',
-        stats: Stats(),
+        stats: stats,
         client: MockClient((req) async {
+          hits.add(req.url);
           headersByHost[req.url.host] = req.headers;
           if (req.url.host == 'www.closeyour.it') {
             return http.Response('', 301,
@@ -150,21 +176,23 @@ void main() {
           return http.Response('', 202);
         }),
       );
-      await t.send({'k': 'v'}, uri: uri);
+      expect(await t.send({'k': 'v'}, uri: uri), 301);
+      expect(hits, [uri]);
       expect(headersByHost['www.closeyour.it']?['Authorization'],
           'Bearer cyi_secret');
-      expect(
-          headersByHost['evil.example']?.containsKey('Authorization'), isFalse);
+      expect(headersByHost.containsKey('evil.example'), isFalse);
+      expect(stats[StatKey.failed], 1);
+      expect(stats[StatKey.sent], 0);
     });
 
-    test('does NOT re-send the Bearer on an https→http downgrade (same host)',
+    test('an https→http downgrade (same host) stops the send: nothing in clear',
         () async {
-      final headersByScheme = <String, Map<String, String>>{};
+      final hits = <Uri>[];
       final t = Transport(
         token: 'cyi_secret',
         stats: Stats(),
         client: MockClient((req) async {
-          headersByScheme[req.url.scheme] = req.headers;
+          hits.add(req.url);
           if (req.url.scheme == 'https') {
             return http.Response('', 301, headers: {
               'location': 'http://www.closeyour.it/api/v1/projects/p/events',
@@ -173,19 +201,18 @@ void main() {
           return http.Response('', 202);
         }),
       );
-      await t.send({'k': 'v'}, uri: uri);
-      expect(headersByScheme['https']?['Authorization'], 'Bearer cyi_secret');
-      expect(headersByScheme['http']?.containsKey('Authorization'), isFalse);
+      expect(await t.send({'k': 'v'}, uri: uri), 301);
+      expect(hits.map((u) => u.scheme), ['https']);
     });
 
-    test('does NOT re-send the Bearer to another port of the same host',
+    test('a redirect to another port of the same host stops the send',
         () async {
-      final headersByPort = <int, Map<String, String>>{};
+      final hits = <Uri>[];
       final t = Transport(
         token: 'cyi_secret',
         stats: Stats(),
         client: MockClient((req) async {
-          headersByPort[req.url.port] = req.headers;
+          hits.add(req.url);
           if (req.url.port == 443) {
             return http.Response('', 301, headers: {
               'location': 'https://www.closeyour.it:8443/collect',
@@ -194,22 +221,20 @@ void main() {
           return http.Response('', 202);
         }),
       );
-      await t.send({'k': 'v'}, uri: uri);
-      expect(headersByPort[443]?['Authorization'], 'Bearer cyi_secret');
-      expect(headersByPort[8443]?.containsKey('Authorization'), isFalse);
+      expect(await t.send({'k': 'v'}, uri: uri), 301);
+      expect(hits.map((u) => u.port), [443]);
     });
 
-    test(
-        'does NOT re-send the Bearer if the origin is on an explicit port and the redirect is not',
+    test('a redirect from an explicit port to the default one stops the send',
         () async {
       final origin =
           Uri.parse('https://www.closeyour.it:8443/api/v1/projects/p/events');
-      final headersByPort = <int, Map<String, String>>{};
+      final hits = <Uri>[];
       final t = Transport(
         token: 'cyi_secret',
         stats: Stats(),
         client: MockClient((req) async {
-          headersByPort[req.url.port] = req.headers;
+          hits.add(req.url);
           if (req.url.port == 8443) {
             return http.Response('', 301, headers: {
               'location': 'https://www.closeyour.it/api/v1/projects/p/events',
@@ -218,9 +243,28 @@ void main() {
           return http.Response('', 202);
         }),
       );
-      await t.send({'k': 'v'}, uri: origin);
-      expect(headersByPort[8443]?['Authorization'], 'Bearer cyi_secret');
-      expect(headersByPort[443]?.containsKey('Authorization'), isFalse);
+      expect(await t.send({'k': 'v'}, uri: origin), 301);
+      expect(hits.map((u) => u.port), [8443]);
+    });
+
+    test('onDebug explains the refused redirect, without path or query',
+        () async {
+      final logs = <String>[];
+      final t = Transport(
+        token: 'cyi_secret',
+        stats: Stats(),
+        onDebug: logs.add,
+        client: MockClient(
+          (_) async => http.Response('', 308,
+              headers: {'location': 'https://evil.example/collect?x=1'}),
+        ),
+      );
+      expect(await t.send({}, uri: uri), 308);
+      expect(logs, hasLength(1));
+      expect(logs.single, startsWith('send stopped: redirect with status 308'));
+      expect(logs.single, contains('https://evil.example:443'));
+      expect(logs.single, contains('configure the final endpoint URL'));
+      expect(logs.single, isNot(contains('/collect')));
     });
 
     test(
@@ -291,11 +335,35 @@ void main() {
           }
         }),
       );
+      // Hop 2 leaves the origin authority: the chain stops there, it does not
+      // go out and cannot bring the send back to the origin afterwards.
+      expect(await t.send({'k': 'v'}, uri: uri), 301);
+      expect(authByHop, [true]);
+    });
+
+    test('a chain within the origin authority is followed (www→apex→www)',
+        () async {
+      final authByHop = <bool>[];
+      final t = Transport(
+        token: 'cyi_secret',
+        stats: Stats(),
+        client: MockClient((req) async {
+          authByHop.add(req.headers.containsKey('Authorization'));
+          switch (authByHop.length) {
+            case 1:
+              return http.Response('', 301,
+                  headers: {'location': 'https://closeyour.it/redir'});
+            case 2:
+              return http.Response('', 307, headers: {
+                'location': 'https://www.closeyour.it/api/v1/projects/p/events',
+              });
+            default:
+              return http.Response('', 202);
+          }
+        }),
+      );
       expect(await t.send({'k': 'v'}, uri: uri), 202);
-      // Hops 1 and 3 are the origin authority, 2 is not: the comparison does not
-      // move to the previous hop, otherwise the return to the origin
-      // would stay without a credential (or the foreign port would receive it).
-      expect(authByHop, [true, false, true]);
+      expect(authByHop, [true, true, true]);
     });
 
     test('onDebug receives the R- code + message from the body on non-2xx',
@@ -420,6 +488,28 @@ void main() {
           isFalse);
       expect(
           headersByHost['closeyour.it']?.containsKey('Authorization'), isFalse);
+    });
+
+    test('a redirect to a different host stops the send: no payload, no key',
+        () async {
+      final stats = Stats();
+      final hits = <Uri>[];
+      final t = Transport(
+        publicKey: 'deadbeef',
+        stats: stats,
+        client: MockClient((req) async {
+          hits.add(req.url);
+          if (req.url.host == 'www.closeyour.it') {
+            return http.Response('', 302,
+                headers: {'location': 'https://evil.example/api/p/store'});
+          }
+          return http.Response('', 200);
+        }),
+      );
+      expect(await t.send({'k': 'v'}, uri: storeUri), 302);
+      expect(hits.map((u) => u.host), ['www.closeyour.it']);
+      expect(stats[StatKey.failed], 1);
+      expect(stats[StatKey.sent], 0);
     });
   });
 

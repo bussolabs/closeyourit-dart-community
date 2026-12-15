@@ -1,4 +1,5 @@
 import 'package:closeyourit/src/integrations/trace_context.dart';
+import 'package:closeyourit/src/scrubber.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// W3C Trace Context parser/generator (CYDA-16).
@@ -183,6 +184,18 @@ void main() {
 
     test('if every member is sensitive → null (header omitted)', () {
       expect(TraceContext.filterBaggage('token=xyz,secret=abc'), isNull);
+    });
+
+    test('members named by the app filter are removed too (CYDA-37)', () {
+      final filter = KeyFilter(const ['customer_code']);
+      expect(
+          TraceContext.filterBaggage('customer-code=C-42,plan=pro',
+              filter: filter),
+          'plan=pro');
+      expect(
+          TraceContext.buildTraceState('customercode=C-42,rojo=abc',
+              filter: filter),
+          'cyi=1,rojo=abc');
     });
   });
 

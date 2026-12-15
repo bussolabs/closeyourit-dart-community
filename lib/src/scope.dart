@@ -120,17 +120,26 @@ class Scope {
   /// Serializes to Sentry keys, including only the sections that have values.
   ///
   /// `user` is reduced to its `id` unless [sendPii]. Tags/extra/contexts go
-  /// through the [Scrubber]. Breadcrumbs become `{values:[...]}`.
-  Map<String, Object?> toEventHash({required bool sendPii}) {
+  /// through the [Scrubber], with the app's extra keys in [filter].
+  /// Breadcrumbs become `{values:[...]}`.
+  Map<String, Object?> toEventHash({
+    required bool sendPii,
+    KeyFilter filter = KeyFilter.none,
+  }) {
     final hash = <String, Object?>{};
 
     final user = _userHash(sendPii: sendPii);
     if (user.isNotEmpty) hash['user'] = user;
     if (_tags.isNotEmpty) {
-      hash['tags'] = Scrubber.scrubMap(Map<String, Object?>.from(_tags));
+      final tags = Map<String, Object?>.from(_tags);
+      hash['tags'] = Scrubber.scrubMap(tags, filter: filter);
     }
-    if (_extra.isNotEmpty) hash['extra'] = Scrubber.scrubMap(_extra);
-    if (_contexts.isNotEmpty) hash['contexts'] = Scrubber.scrubMap(_contexts);
+    if (_extra.isNotEmpty) {
+      hash['extra'] = Scrubber.scrubMap(_extra, filter: filter);
+    }
+    if (_contexts.isNotEmpty) {
+      hash['contexts'] = Scrubber.scrubMap(_contexts, filter: filter);
+    }
     if (request != null) hash['request'] = request;
     final crumbs = breadcrumbs.toJson();
     if (crumbs != null) hash['breadcrumbs'] = crumbs;

@@ -1,4 +1,5 @@
 import 'log_level.dart';
+import 'scrubber.dart';
 import 'stats.dart';
 
 /// Hook applied to every payload before sending. Returns the payload
@@ -64,6 +65,7 @@ class CloseYourItOptions {
     this.maxQueue = 30,
     this.persistOffline = true,
     this.maxPersistedEvents = 50,
+    this.filterParameters = const [],
     this.beforeSend,
     this.onDiagnostic,
     this.enabled = true,
@@ -254,6 +256,23 @@ class CloseYourItOptions {
   /// (preferring to keep recent crashes). Avoids unbounded growth during
   /// long offline periods.
   final int maxPersistedEvents;
+
+  /// Extra keys to redact, on top of the built-in sensitive list. Empty by
+  /// default. A [String] redacts every key that contains it, ignoring case and
+  /// symbols (`'customer_code'` also covers `CustomerCode`); a [RegExp] is
+  /// applied to the key as is. Same rule as the Ruby and Python SDKs.
+  ///
+  /// It applies to event scope (tags/extra/contexts), breadcrumb data, log
+  /// attributes, the payload persisted offline, query parameters of the
+  /// URLs recorded by the Dio interceptor (with [sendPii]), its allowed
+  /// request headers and the propagated `tracestate`/`baggage` members. It
+  /// does **not** apply to free text (exception and log messages): those keep
+  /// the built-in rule only. Entries that cannot work (an empty term, a
+  /// pattern that throws) are ignored ([keyFilter]).
+  final List<Pattern> filterParameters;
+
+  /// [filterParameters] compiled once, passed explicitly to every scrub.
+  late final KeyFilter keyFilter = KeyFilter(filterParameters);
 
   /// Scrub/drop hook applied to every payload.
   final BeforeSend? beforeSend;

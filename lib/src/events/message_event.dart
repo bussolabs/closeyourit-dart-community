@@ -33,6 +33,7 @@ class MessageEvent {
     final scopeContexts =
         (base.remove('contexts') as Map<String, Object?>?) ?? const {};
 
+    final scrubbed = Scrubber.scrubMessage(message);
     return <String, Object?>{
       'event_id': eventId,
       'timestamp': occurredAt.toIso8601String(),
@@ -43,7 +44,7 @@ class MessageEvent {
       // Scrub the message on captureMessage too, not only on errors and logs: a
       // diagnostic message can carry an access header just like an
       // exception. Parity with the Ruby gem (MessageEvent) and the JS client.
-      'message': {'formatted': Scrubber.scrubMessage(message)},
+      'message': {'formatted': scrubbed},
       'contexts': <String, Object?>{
         'runtime': const {'name': 'dart', 'version': closeYourItSdkVersion},
         ...scopeContexts,
@@ -53,6 +54,7 @@ class MessageEvent {
         'version': closeYourItSdkVersion
       },
       ...base,
+      if (scrubbed == Scrubber.scanLimitMarker) 'truncated': true,
       if (traceId != null) 'trace_id': traceId,
     };
   }

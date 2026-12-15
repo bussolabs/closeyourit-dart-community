@@ -60,6 +60,17 @@ enum DropReason {
   /// Send skipped because the transport has already been closed ([close]).
   clientClosed(null),
 
+  /// Send skipped because its payload could not be encoded as JSON (e.g. a
+  /// value added by `beforeSend` that JSON does not know): nothing reached
+  /// the network (CYDA-32).
+  encodeFailed(StatKey.failed),
+
+  /// The offline store could not write the event to disk (directory not
+  /// writable, disk full, a custom store that throws): it is not counted as
+  /// `persisted` and is only sent right away, with no copy for a later
+  /// replay (CYDA-32).
+  persistFailed(null),
+
   /// Permanent rejection by the backend (non-retryable 4xx): dropped from disk.
   permanentReject(StatKey.discarded),
 

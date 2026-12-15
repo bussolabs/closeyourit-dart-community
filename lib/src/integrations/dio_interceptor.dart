@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:meta/meta.dart';
 
 import '../client.dart';
 import '../close_your_it.dart';
@@ -33,7 +34,19 @@ class CloseYourItDioInterceptor extends Interceptor {
   final String Function() _newSpanId;
 
   /// Recent timestamps per `host\npath` key — repeated_http sliding window.
+  /// Insertion-ordered: the least recently used key comes first.
   final Map<String, List<int>> _httpWindow = <String, List<int>>{};
+
+  /// Upper bound on the keys kept in [_httpWindow]; beyond it the least
+  /// recently used key is dropped.
+  static const int _maxTrackedKeys = 256;
+
+  /// Time (ms epoch) of the last sweep of stale keys, at most one per window.
+  int? _lastSweepMs;
+
+  /// Number of host+path keys currently tracked for repeated_http.
+  @visibleForTesting
+  int get trackedKeyCount => _httpWindow.length;
 
   CloseYourItClient? get _client => _injected ?? CloseYourIt.client;
 
@@ -41,8 +54,8 @@ class CloseYourItDioInterceptor extends Interceptor {
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
     final client = _client;
     if (client != null) {
-      final safeUrl =
-          Scrubber.sanitizeUri(options.uri, sendPii: client.options.sendPii);
+      final safeUrl = Scrubber.sanitizeUri(options.uri,
+          sendPii: client.options.sendPii, filter: client.options.keyFilter);
       client.addBreadcrumb(
         message: '${options.method} $safeUrl',
         category: 'http',
@@ -57,8 +70,8 @@ class CloseYourItDioInterceptor extends Interceptor {
         options.extra[_requestKey] = <String, Object?>{
           'method': options.method,
           'url': safeUrl,
-          'headers': _allowlistedHeaders(
-              options.headers, client.options.requestHeaderAllowlist),
+          'headers': _allowlistedHeaders(options.headers,
+              client.options.requestHeaderAllowlist, client.options.keyFilter),
         };
       }
       // Time the call for the slow_external_http verdict (opt-in).
@@ -102,11 +115,13 @@ class CloseYourItDioInterceptor extends Interceptor {
         headers,
         TraceContext.tracestateHeader,
         TraceContext.buildTraceState(
-            _readHeader(headers, TraceContext.tracestateHeader)));
+            _readHeader(headers, TraceContext.tracestateHeader),
+            filter: client.options.keyFilter));
 
     // We never generate baggage: at most we clean the one set by the caller.
     final baggage = TraceContext.filterBaggage(
-        _readHeader(headers, TraceContext.baggageHeader));
+        _readHeader(headers, TraceContext.baggageHeader),
+        filter: client.options.keyFilter);
     if (baggage == null) {
       _removeHeader(headers, TraceContext.baggageHeader);
     } else {
@@ -130,7 +145,7 @@ class CloseYourItDioInterceptor extends Interceptor {
     final client = _client;
     if (client != null) {
       final safeUrl = Scrubber.sanitizeUri(response.requestOptions.uri,
-          sendPii: client.options.sendPii);
+          sendPii: client.options.sendPii, filter: client.options.keyFilter);
       client.addBreadcrumb(
         message: 'HTTP ${response.statusCode} $safeUrl',
         category: 'http',
@@ -152,7 +167,7 @@ class CloseYourItDioInterceptor extends Interceptor {
     final status = err.response?.statusCode;
     if (client != null) {
       final safeUrl = Scrubber.sanitizeUri(err.requestOptions.uri,
-          sendPii: client.options.sendPii);
+          sendPii: client.options.sendPii, filter: client.options.keyFilter);
       if (status != null && status >= 500) {
         client.captureException(
           err,
@@ -227,13 +242,30 @@ class CloseYourItDioInterceptor extends Interceptor {
     final now = _nowMs();
     final key = '$host\n$path';
     final cutoff = now - options.repeatedHttpWindowMs;
-    final hits = (_httpWindow[key] ??= <int>[])
+    _sweepStaleKeys(now, cutoff, options.repeatedHttpWindowMs);
+    // Re-inserted on every hit, so the map stays ordered by last use.
+    final hits = (_httpWindow.remove(key) ?? <int>[])
       ..removeWhere((t) => t < cutoff)
       ..add(now);
+    _httpWindow[key] = hits;
+    if (_httpWindow.length > _maxTrackedKeys) {
+      _httpWindow.remove(_httpWindow.keys.first);
+    }
 
     if (hits.length == options.repeatedHttpThreshold) {
       client.recordRepeatedHttp(host: host, path: path, count: hits.length);
     }
+  }
+
+  /// Drops the keys whose last call fell out of the window, so hosts and paths
+  /// no longer called are forgotten. Runs at most once per window, on the next
+  /// recorded call: nothing is swept while the app is idle.
+  void _sweepStaleKeys(int now, int cutoff, int windowMs) {
+    final last = _lastSweepMs;
+    // A clock moved backwards (now < last) sweeps instead of waiting.
+    if (last != null && now >= last && now - last < windowMs) return;
+    _lastSweepMs = now;
+    _httpWindow.removeWhere((_, hits) => hits.isEmpty || hits.last < cutoff);
   }
 
   /// Path with uuids and runs of ≥3 digits → placeholders (same route = same
@@ -273,14 +305,16 @@ class CloseYourItDioInterceptor extends Interceptor {
         .forEach(headers.remove);
   }
 
-  /// Allowed headers, always excluding sensitive ones ([Scrubber.sensitiveKey]).
+  /// Allowed headers, always excluding sensitive ones
+  /// ([Scrubber.isSensitiveKey], with the app's extra keys in [filter]).
   Map<String, Object?> _allowlistedHeaders(
-      Map<String, dynamic> headers, List<String> allow) {
+      Map<String, dynamic> headers, List<String> allow, KeyFilter filter) {
     final allowed = allow.map((h) => h.toLowerCase()).toSet();
     final out = <String, Object?>{};
     headers.forEach((key, value) {
       final lower = key.toLowerCase();
-      if (allowed.contains(lower) && !Scrubber.sensitiveKey.hasMatch(lower)) {
+      if (allowed.contains(lower) &&
+          !Scrubber.isSensitiveKey(key, filter: filter)) {
         out[key] = value.toString();
       }
     });

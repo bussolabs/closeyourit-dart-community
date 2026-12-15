@@ -91,6 +91,45 @@ class _UnremovableStore implements OfflineStore {
   List<PendingEvent> readAll() => List.of(_events);
 }
 
+/// Custom store whose write always fails, as a full disk would make it
+/// (CYDA-32): the client must neither crash nor count the event as persisted.
+class _ThrowingStore implements OfflineStore {
+  @override
+  void add(String id,
+      {required Uri uri, required Map<String, Object?> payload}) {
+    throw const FileSystemException('No space left on device');
+  }
+
+  @override
+  bool remove(String id) => true;
+
+  @override
+  bool recordFailure(String id) => false;
+
+  @override
+  List<PendingEvent> readAll() => const [];
+}
+
+/// Free-form toString() that carries a secret: it must never be sent.
+class _Credentials {
+  _Credentials(this.password);
+
+  final String password;
+
+  @override
+  String toString() => 'Credentials(password: $password)';
+}
+
+/// Object that describes itself in structured form, token included.
+class _Described {
+  _Described(this.user, this.token);
+
+  final String user;
+  final String token;
+
+  Map<String, Object?> toJson() => {'user': user, 'token': token};
+}
+
 /// Unbounded in-memory store: every record stays due until it is removed and
 /// failures never drop it, so a replay sees everything the session persisted.
 class _KeepAllStore implements OfflineStore {
@@ -476,6 +515,131 @@ void main() {
           File(dir.listSync().whereType<File>().single.path).readAsStringSync();
       expect(raw, isNot(contains('LEAK')));
       expect(raw, contains('[FILTERED]'));
+    });
+  });
+
+  group('Values JSON does not know are converted safely (CYDA-32)', () {
+    test('a date in the context arrives as ISO text and the send succeeds',
+        () async {
+      final h = _Harness(dir, online: true);
+      h.client.setContext('order', {'placed_at': DateTime.utc(2026, 11, 13)});
+      h.client.captureException(StateError('x'));
+      await h.client.flush();
+
+      expect(h.stats[StatKey.sent], 1);
+      final order = (h.bodies.single['contexts'] as Map)['order'] as Map;
+      expect(order['placed_at'], '2026-11-13T00:00:00.000Z');
+    });
+
+    test('a set arrives as a list, with its password redacted', () async {
+      final h = _Harness(dir, online: true);
+      h.client.setExtra('accounts', {
+        {'user': 'ada', 'password': 'hunter2'},
+      });
+      h.client.captureException(StateError('x'));
+      await h.client.flush();
+
+      expect(h.stats[StatKey.sent], 1);
+      final extra = h.bodies.single['extra'] as Map;
+      expect(extra['accounts'], [
+        {'user': 'ada', 'password': '[FILTERED]'},
+      ]);
+      expect(jsonEncode(h.bodies.single), isNot(contains('hunter2')));
+    });
+
+    test(
+        'an unknown object becomes its type name: its toString reaches '
+        'neither the wire nor the disk', () async {
+      final h = _Harness(dir, online: false); // the file stays on disk
+      h.client.setExtra('connection', _Credentials('hunter2'));
+      h.client.captureException(StateError('x'));
+      await h.client.flush();
+
+      expect(h.stats[StatKey.persisted], 1);
+      expect(h.bodies, hasLength(1)); // the send was attempted
+      expect((h.bodies.single['extra'] as Map)['connection'], '_Credentials');
+      expect(jsonEncode(h.bodies.single), isNot(contains('hunter2')));
+      final raw =
+          File(dir.listSync().whereType<File>().single.path).readAsStringSync();
+      expect(raw, contains('_Credentials'));
+      expect(raw, isNot(contains('hunter2')));
+    });
+
+    test('an object with toJson arrives structured, with its token redacted',
+        () async {
+      final h = _Harness(dir, online: true);
+      h.client.setExtra('auth_state', _Described('ada', 'abc123'));
+      h.client.captureException(StateError('x'));
+      await h.client.flush();
+
+      final extra = h.bodies.single['extra'] as Map;
+      expect(extra['auth_state'], {'user': 'ada', 'token': '[FILTERED]'});
+      expect(jsonEncode(h.bodies.single), isNot(contains('abc123')));
+    });
+
+    test('a web address arrives without credentials or parameters', () async {
+      final h = _Harness(dir, online: true);
+      h.client.setExtra(
+          'link', Uri.parse('https://ada:s3cret@api.x.it/p?token=abc#top'));
+      h.client.captureException(StateError('x'));
+      await h.client.flush();
+
+      expect((h.bodies.single['extra'] as Map)['link'], 'https://api.x.it/p');
+      final json = jsonEncode(h.bodies.single);
+      expect(json, isNot(contains('s3cret')));
+      expect(json, isNot(contains('token=abc')));
+    });
+  });
+
+  group('A failed write to the offline store (CYDA-32)', () {
+    test(
+        'directory not writable: the error still leaves right away, '
+        'persisted stays 0 and persistFailed is 1', () async {
+      final blocker = File('${dir.path}/blocker')..writeAsStringSync('x');
+      final queue = Directory('${blocker.path}/queue');
+      final h = _Harness(queue, online: true);
+      expect(() => h.client.captureException(StateError('x')), returnsNormally);
+      await h.client.flush();
+
+      expect(h.stats[StatKey.persisted], 0);
+      expect(h.stats.drops(DropReason.persistFailed), 1);
+      expect(h.stats[StatKey.sent], 1);
+      expect(h.bodies, hasLength(1));
+
+      // Next start: nothing was saved, so nothing is replayed.
+      final boot2 = _Harness(queue, online: true);
+      boot2.client.replayPending();
+      await boot2.client.flush();
+      expect(boot2.stats[StatKey.replayed], 0);
+      expect(boot2.bodies, isEmpty);
+    });
+
+    test('a custom store that throws: the app goes on and the error is sent',
+        () async {
+      final stats = Stats();
+      final bodies = <Object?>[];
+      final client = CloseYourItClient(
+        _options(),
+        transport: Transport(
+          token: 'cyi_t',
+          stats: stats,
+          client: MockClient((req) async {
+            bodies.add(jsonDecode(req.body));
+            return http.Response('{"data":{}}', 202);
+          }),
+        ),
+        stats: stats,
+        worker: BackgroundWorker(stats: stats),
+        store: _ThrowingStore(),
+      );
+      expect(() => client.captureException(StateError('x')), returnsNormally);
+      await client.flush();
+
+      expect(stats[StatKey.persisted], 0);
+      expect(stats.drops(DropReason.persistFailed), 1);
+      expect(stats[StatKey.enqueued], 1);
+      expect(stats[StatKey.sent], 1);
+      expect(bodies, hasLength(1));
     });
   });
 

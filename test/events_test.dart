@@ -120,7 +120,7 @@ void main() {
 
       final formatted = (json['message']! as Map)['formatted']! as String;
       expect(formatted, isNot(contains('hunter2')));
-      expect(formatted, 'login failed [FILTERED]');
+      expect(formatted, 'login failed password=[FILTERED]');
     });
 
     test(
@@ -133,7 +133,7 @@ void main() {
 
       final formatted = (json['message']! as Map)['formatted']! as String;
       expect(formatted.contains('EXAMPLE_NOT_A_CREDENTIAL'), isFalse);
-      expect(formatted, '[FILTERED]');
+      expect(formatted, 'Authorization: [FILTERED]');
     });
 
     test('message.formatted + level + sdk', () {
@@ -260,7 +260,7 @@ void main() {
         environment: 'production',
       ).toJson();
       expect(json['message'], isNot(contains('EXAMPLE_NOT_A_CREDENTIAL')));
-      expect(json['message'], 'upstream 401 — [FILTERED]');
+      expect(json['message'], 'upstream 401 — Authorization: [FILTERED]');
     });
   });
 }

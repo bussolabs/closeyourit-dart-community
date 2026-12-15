@@ -1,0 +1,8 @@
+{
+  "contract": "closeyourit-scrubbing",
+  "version": 1,
+  "rule": "errors-and-logs",
+  "placeholder": "[FILTERED]",
+  "keys": "fixtures/keys.json",
+  "messages": "fixtures/messages.json"
+}

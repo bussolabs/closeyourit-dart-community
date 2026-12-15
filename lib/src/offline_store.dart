@@ -26,12 +26,19 @@ class PendingEvent {
 /// By persisting it to disk (Crashlytics pattern), it survives the crash and is
 /// resent on the next start.
 ///
-/// Contract: **never throws** (telemetry must not crash the host);
-/// [add] is **synchronous** so the event is on disk before the process can
-/// die; the implementation **scrubs** the payload before writing it (no
-/// plaintext secret on disk).
+/// Contract: [remove], [recordFailure] and [readAll] **never throw** (telemetry
+/// must not crash the host); [add] is **synchronous** so the event is on disk
+/// before the process can die, and it is the only method that may throw, to
+/// report a failed write; the implementation **scrubs** the payload before
+/// writing it (no plaintext secret on disk).
 abstract interface class OfflineStore {
-  /// Persists [payload] under [id], bound for [uri]. Synchronous and best-effort.
+  /// Persists [payload] under [id], bound for [uri]. Synchronous.
+  ///
+  /// Throws when the record could not be written (CYDA-32): the client then
+  /// does not count it as persisted, records `DropReason.persistFailed` and
+  /// still sends the event right away. A failed write must leave no partial
+  /// record behind. A store that never throws stays valid: every return is
+  /// read as "written".
   void add(String id,
       {required Uri uri, required Map<String, Object?> payload});
 

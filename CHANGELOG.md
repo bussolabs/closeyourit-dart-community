@@ -5,6 +5,64 @@ versioni [SemVer](https://semver.org/lang/it/).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-15
+
+### Modificato
+
+- I messaggi nascondono credenziali riconoscibili e password negli URL indicando il tipo. I percorsi personali iniziano con ~. Oltre 65.536 byte in UTF-8 il filtro oscura tutto il testo (CYRA-1142).
+
+### Corretto
+
+- Se il nome del tipo di errore supera da solo il limite di invio, il messaggio breve resta leggibile e il nome conserva il suo inizio (CYDA-41).
+
+## [0.12.0] - 2026-11-22
+
+### Modificato
+
+- **I messaggi d'errore e di log sono ripuliti come fa il server.** Si nasconde il valore e il nome del campo resta: `password=hunter2` diventa `password=[FILTERED]` (prima tutto `[FILTERED]`) e `Authorization: Bearer …` diventa `Authorization: [FILTERED]`, con il valore nascosto fino a fine riga. In più, come sul server, spariscono gli indirizzi email scritti nel testo e i valori sensibili dei dati citati fra virgolette (`{"token": {…}}` diventa `{"token": "[FILTERED]"}`), e un campo `e-mail` o `e_mail` è nascosto come `email`. Restano le protezioni che la libreria aveva già: `password: …` con i due punti, `X-Auth: Bearer …` e una credenziale citata in prosa sono ancora nascosti. Chi cerca nei messaggi il solo `[FILTERED]` vedrà ora il nome del campo davanti.
+
+### Aggiunto
+
+- **Esempi di pulizia condivisi con il server.** `contracts/scrubbing/v1` elenca nomi di campo e testi con il risultato atteso dal server; i test li provano uno per uno e falliscono se una regola cambia o se un esempio viene modificato senza aggiornarne l'impronta.
+
+## [0.11.0] - 2026-11-20
+
+### Aggiunto
+
+- **Campi da nascondere scelti dall'app.** La nuova impostazione `filterParameters` (vuota di partenza) aggiunge i propri campi a quelli già nascosti come `[FILTERED]`. Una parola nasconde ogni campo che la contiene, ignorando maiuscole e simboli (`'customer_code'` copre anche `CustomerCode` e `X-Customer-Code`); una `RegExp` si applica al nome così com'è. Vale per dati extra, tag e contesti degli errori, cronologia, attributi dei log, copia salvata sul telefono, parametri degli indirizzi registrati dall'interceptor Dio, intestazioni ammesse e `tracestate`/`baggage` propagati. Non tocca i testi liberi dei messaggi. Le voci che non possono funzionare (vuote, solo simboli, un modello che lancia) sono ignorate: la segnalazione non si blocca mai. È la stessa regola di `filter_parameters` negli SDK Ruby e Python. Senza l'impostazione non cambia nulla.
+
+## [0.10.9] - 2026-11-13
+
+### Corretto
+
+- **L'interceptor Dio non ricorda più per sempre gli indirizzi chiamati.** Con la ricerca dei problemi di prestazioni attiva, gli indirizzi senza chiamate nell'ultima finestra di `repeatedHttpWindowMs` vengono tolti alla chiamata registrata successiva (al massimo una pulizia per finestra), e l'elenco tiene al massimo 256 indirizzi scartando quello usato meno di recente. L'avviso sulle chiamate ripetute funziona come prima.
+
+## [0.10.8] - 2026-11-13
+
+### Corretto
+
+- **Un record lanciato come errore viene segnalato.** Prima `throw (404, 'non trovato')` faceva fallire il controllo dei doppioni con un errore della libreria e la segnalazione andava persa; ora arriva come le altre. Come testi e numeri, un record non è mai scartato come doppione: lo stesso record rilanciato produce due segnalazioni.
+
+## [0.10.7] - 2026-11-13
+
+### Corretto
+
+- **Date, insiemi e valori a scelta fissa non fanno più sparire le segnalazioni.** Prima dell'invio e del salvataggio su disco una `DateTime` diventa testo ISO 8601, un `Set` un elenco ripulito, un `enum` il suo nome, una `Duration` i microsecondi e un `Uri` il solo indirizzo senza credenziali, parametri e frammento. Un oggetto con `toJson()` passa dalla stessa pulizia, quindi le chiavi sensibili restano `[FILTERED]`; ogni altro oggetto diventa solo il nome del suo tipo, mai il suo `toString()`, che può contenere segreti.
+- **Un invio che non si può preparare compare nei contatori.** Un dato che non si può convertire in JSON (per esempio aggiunto da `beforeSend`) salta l'invio senza bloccare l'app e conta col nuovo motivo `DropReason.encodeFailed`, sommato anche a `failed`.
+- **Un salvataggio su disco fallito non è più contato come riuscito.** Se la coda offline non riesce a scrivere l'errore (cartella non scrivibile, disco pieno, scrittura interrotta) il file incompleto viene cancellato, `persisted` non aumenta e compare il nuovo motivo `DropReason.persistFailed`; l'errore parte comunque subito. Un `OfflineStore` personalizzato può segnalare il fallimento lanciando da `add`; quelli che non lanciano restano validi senza modifiche.
+
+## [0.10.6] - 2026-11-13
+
+### Sicurezza
+
+- **Nessun invio dopo un redirect verso un'altra origine.** Un redirect verso un altro dominio, un'altra porta o da `https` a `http` ferma l'invio, con il `token` e con la public key: il payload e la chiave non arrivano mai all'altra destinazione. Restano seguiti i redirect tra variante `www.` e dominio nudo e da `http` a `https` sullo stesso host. L'invio fermato restituisce lo status del redirect, conta come `failed` e, con `debug: true`, lo segnala; se capita, imposta come `endpointUrl` l'URL finale del backend.
+
+## [0.10.5] - 2026-11-12
+
+### Corretto
+
+- **Le segnalazioni troppo grandi non vengono più respinte per intero.** Ogni invio è misurato in byte dopo la conversione in JSON e tenuto sotto 512 KB, lo stesso limite del client JS. Oltre il limite si tolgono prima le parti meno importanti (breadcrumb più vecchi, `request`, contesti personalizzati, `extra`, `tags`, frame lontani dal crash, tenendo sempre i 10 più vicini) e solo alla fine si accorcia il testo dell'errore, senza spezzare caratteri; anche il peso in `user`, nei contesti di base o nei dati aggiunti da `beforeSend` viene ridotto, così il limite vale per ogni invio; l'invio ridotto porta `truncated: true`. Un log troppo grande perde prima gli `attributes` e poi parte del messaggio, e un gruppo di log pesante parte in più invii senza perderne nessuno. Anche la copia salvata sul dispositivo è già ridotta, e gli errori enormi salvati da versioni precedenti vengono ridotti al rinvio invece di essere scartati.
+
 ## [0.10.4] - 2026-11-12
 
 ### Corretto

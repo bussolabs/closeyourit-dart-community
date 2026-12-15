@@ -6,8 +6,8 @@ import '../version.dart';
 /// Structured log entry, sent to `POST …/logs` (in batches).
 ///
 /// Mirrors `CloseYourIt::Events::LogEvent`. The [attributes] are scrubbed at
-/// construction; [traceId] correlates the log with errors/metrics of the same
-/// operation.
+/// construction, with the app's extra keys in `filter`; [traceId] correlates
+/// the log with errors/metrics of the same operation.
 class LogEvent {
   LogEvent({
     required this.message,
@@ -19,11 +19,12 @@ class LogEvent {
     Map<String, Object?>? attributes,
     String? eventId,
     DateTime? occurredAt,
+    KeyFilter filter = KeyFilter.none,
   })  : eventId = eventId ?? Uuid.v4NoDashes(),
         occurredAt = (occurredAt ?? DateTime.now()).toUtc(),
         attributes = (attributes == null || attributes.isEmpty)
             ? null
-            : Scrubber.scrubMap(attributes);
+            : Scrubber.scrubMap(attributes, filter: filter);
 
   final String eventId;
   final DateTime occurredAt;
@@ -39,13 +40,15 @@ class LogEvent {
   static const String ingestPath = 'logs';
 
   Map<String, Object?> toJson() {
+    final scrubbed = Scrubber.scrubMessage(message);
     return <String, Object?>{
       'event_id': eventId,
       'timestamp': occurredAt.toIso8601String(),
       'level': level.wire,
       // Scrub the message on logs too (not only on exception.message): a log can carry
       // PII/secrets just like an error. Parity with ErrorEvent and the Ruby gem (LogEvent).
-      'message': Scrubber.scrubMessage(message),
+      'message': scrubbed,
+      if (scrubbed == Scrubber.scanLimitMarker) 'truncated': true,
       if (attributes != null) 'attributes': attributes,
       if (logger != null) 'logger': logger,
       if (traceId != null) 'trace_id': traceId,

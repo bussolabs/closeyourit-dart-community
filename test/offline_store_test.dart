@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -53,6 +54,37 @@ void main() {
       store.add('crash1', uri: uri, payload: {'level': 'fatal'});
       // No await, no flush: the file must already exist.
       expect(File('${dir.path}/crash1.json').existsSync(), isTrue);
+    });
+
+    test('add throws when the directory cannot be created (CYDA-32)', () {
+      final blocker = File('${dir.path}/blocker')..writeAsStringSync('x');
+      final store = FileOfflineStore(Directory('${blocker.path}/queue'));
+      expect(
+        () => store.add('id1', uri: uri, payload: {'level': 'error'}),
+        throwsA(isA<FileSystemException>()),
+      );
+    });
+
+    test(
+        'a write interrupted midway throws and leaves no partial file, '
+        'so the next start replays nothing (CYDA-32)', () {
+      final drops = <DropReason>[];
+      final store = FileOfflineStore(dir, onDrop: drops.add);
+      final torn = <String>[];
+      expect(
+        () => IOOverrides.runZoned(
+          () => store.add('torn', uri: uri, payload: {'level': 'fatal'}),
+          createFile: (path) =>
+              _HalfWriteFile(Zone.root.run(() => File(path)), torn),
+        ),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(torn, ['${dir.path}/torn.json']); // half the bytes did land
+      expect(dir.listSync(), isEmpty);
+
+      // Next start: nothing to replay and no corrupted record to report.
+      expect(FileOfflineStore(dir, onDrop: drops.add).readAll(), isEmpty);
+      expect(drops, isEmpty);
     });
 
     test('remove deletes the event and confirms the outcome (true)', () {
@@ -477,4 +509,37 @@ void _writeRaw(
   // As if written at `stored_at`: the index built without reading the files
   // relies on the modification time (CYDA-31).
   file.setLastModifiedSync(storedAt);
+}
+
+/// A [File] whose write stops halfway with a disk error, as when the disk
+/// fills up mid-write: half the bytes land on disk, then the write throws.
+/// Records in `torn` the path it left half-written.
+class _HalfWriteFile extends Fake implements File {
+  _HalfWriteFile(this._real, this._torn);
+
+  final File _real;
+  final List<String> _torn;
+
+  @override
+  String get path => _real.path;
+
+  @override
+  bool existsSync() => _real.existsSync();
+
+  @override
+  void deleteSync({bool recursive = false}) =>
+      _real.deleteSync(recursive: recursive);
+
+  @override
+  void writeAsStringSync(
+    String contents, {
+    FileMode mode = FileMode.write,
+    Encoding encoding = utf8,
+    bool flush = false,
+  }) {
+    final half = contents.substring(0, contents.length ~/ 2);
+    _real.writeAsStringSync(half, mode: mode, encoding: encoding, flush: flush);
+    _torn.add(path);
+    throw FileSystemException('No space left on device', path);
+  }
 }

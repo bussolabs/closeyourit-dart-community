@@ -111,6 +111,7 @@ class ErrorEvent {
         'version': closeYourItSdkVersion
       },
       ...base,
+      if (value == Scrubber.scanLimitMarker) 'truncated': true,
       // After `...base`: the per-request snapshot wins over any leftover
       // `request` in the scope (concurrent request isolation, CYDA-9).
       if (request != null) 'request': request,

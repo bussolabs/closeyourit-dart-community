@@ -126,31 +126,39 @@ abstract final class TraceContext {
   /// first (leftmost = most recent, per W3C) followed by the still-valid
   /// members of [incoming].
   ///
-  /// Removes members with a sensitive key ([Scrubber.sensitiveKey]) — so an
-  /// internal `baggage` does not leak — and any upstream `cyi` (no
-  /// duplicates), then truncates the total to [_maxTraceStateMembers].
-  static String buildTraceState(String? incoming) {
+  /// Removes members with a sensitive key ([Scrubber.isSensitiveKey], with the
+  /// app's extra keys in [filter]) — so an internal `baggage` does not leak —
+  /// and any upstream `cyi` (no duplicates), then truncates the total to
+  /// [_maxTraceStateMembers].
+  static String buildTraceState(
+    String? incoming, {
+    KeyFilter filter = KeyFilter.none,
+  }) {
     final members = <String>[_vendorMember];
     for (final member in _splitMembers(incoming)) {
       if (members.length >= _maxTraceStateMembers) break;
       final key = _memberKey(member);
       if (key == null) continue;
       if (key == vendorKey) continue; // already represented by our entry
-      if (Scrubber.sensitiveKey.hasMatch(key)) continue;
+      if (Scrubber.isSensitiveKey(key, filter: filter)) continue;
       members.add(member);
     }
     return members.join(',');
   }
 
   /// Filters the outgoing `baggage` header by removing members with a sensitive
-  /// key; returns `null` if nothing is left (the header must then be omitted).
+  /// key (built-in list plus [filter]); returns `null` if nothing is left (the
+  /// header must then be omitted).
   /// We never generate baggage: at most we clean the one set by the caller.
-  static String? filterBaggage(String? incoming) {
+  static String? filterBaggage(
+    String? incoming, {
+    KeyFilter filter = KeyFilter.none,
+  }) {
     final kept = <String>[];
     for (final member in _splitMembers(incoming)) {
       final key = _memberKey(member);
       if (key == null) continue;
-      if (Scrubber.sensitiveKey.hasMatch(key)) continue;
+      if (Scrubber.isSensitiveKey(key, filter: filter)) continue;
       kept.add(member);
     }
     return kept.isEmpty ? null : kept.join(',');

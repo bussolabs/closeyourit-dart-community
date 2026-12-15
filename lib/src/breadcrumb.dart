@@ -3,7 +3,8 @@ import 'scrubber.dart';
 /// Single history entry (breadcrumb), in Sentry format.
 ///
 /// Attached to events as `breadcrumbs.values[]`. The [data] are scrubbed at
-/// construction (defense in depth on PII).
+/// construction (defense in depth on PII), with the app's extra keys in
+/// `filter`.
 class Breadcrumb {
   Breadcrumb({
     required this.message,
@@ -12,8 +13,11 @@ class Breadcrumb {
     this.level = 'info',
     Map<String, Object?>? data,
     DateTime? timestamp,
+    KeyFilter filter = KeyFilter.none,
   })  : timestamp = (timestamp ?? DateTime.now()).toUtc(),
-        data = (data == null || data.isEmpty) ? null : Scrubber.scrubMap(data);
+        data = (data == null || data.isEmpty)
+            ? null
+            : Scrubber.scrubMap(data, filter: filter);
 
   /// Event instant (UTC).
   final DateTime timestamp;

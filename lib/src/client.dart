@@ -16,6 +16,7 @@ import 'log_buffer.dart';
 import 'log_level.dart';
 import 'logger.dart';
 import 'offline_store.dart';
+import 'payload_budget.dart';
 import 'scope.dart';
 import 'scrubber.dart';
 import 'stats.dart';
@@ -184,7 +185,7 @@ class CloseYourItClient {
       release: effectiveRelease,
       handled: handled,
       level: level,
-      scopeHash: scope.toEventHash(sendPii: options.sendPii),
+      scopeHash: _scopeHash(),
       traceId: scope.ensureTraceId(),
       request: request,
       contexts: contexts,
@@ -208,7 +209,7 @@ class CloseYourItClient {
       environment: options.environment,
       release: effectiveRelease,
       level: level,
-      scopeHash: scope.toEventHash(sendPii: options.sendPii),
+      scopeHash: _scopeHash(),
       traceId: scope.ensureTraceId(),
     );
     _enqueue(event.toJson(), _eventsUri, persist: true);
@@ -380,6 +381,7 @@ class CloseYourItClient {
         release: effectiveRelease,
         traceId: scope.ensureTraceId(),
         attributes: attributes,
+        filter: options.keyFilter,
       ),
     );
   }
@@ -470,6 +472,12 @@ class CloseYourItClient {
   /// Clears the scope.
   void clearScope() => scope.clear();
 
+  /// Scope serialized for an event, scrubbed with the app's extra keys too.
+  Map<String, Object?> _scopeHash() {
+    final filter = options.keyFilter;
+    return scope.toEventHash(sendPii: options.sendPii, filter: filter);
+  }
+
   /// Adds a breadcrumb (no-op if breadcrumbs are disabled).
   void addBreadcrumb({
     required String message,
@@ -481,11 +489,13 @@ class CloseYourItClient {
     if (!options.breadcrumbsEnabled) return;
     scope.addBreadcrumb(
       Breadcrumb(
-          message: message,
-          category: category,
-          type: type,
-          level: level,
-          data: data),
+        message: message,
+        category: category,
+        type: type,
+        level: level,
+        data: data,
+        filter: options.keyFilter,
+      ),
     );
   }
 
@@ -515,6 +525,10 @@ class CloseYourItClient {
 
   // -------------------------------------------------------------- internals
 
+  /// Sends [payload] to [uri] through `beforeSend`, the byte budget (CYDA-40)
+  /// and — with [persist] and a store — the offline queue. The budget is
+  /// applied right after scrubbing, so the copy written to disk is already the
+  /// reduced one.
   void _enqueue(Map<String, Object?> payload, Uri uri, {bool persist = false}) {
     final hook = options.beforeSend;
     Map<String, Object?> body = payload;
@@ -536,13 +550,24 @@ class CloseYourItClient {
     final store = _store;
     if (persist && store != null) {
       // Synchronous persistence BEFORE sending: if the process dies (or is
-      // offline) the event is already on disk. The store scrubs the payload → no
-      // plaintext secret on disk (the scrubbed copy is sent, so it is the
-      // same thing that may be resent at boot).
+      // offline) the event is already on disk. The payload is scrubbed, then
+      // brought under the byte budget (CYDA-40) → no plaintext secret and no
+      // oversized record on disk; the same copy is sent, so it is the same
+      // thing that may be resent at boot.
       final id = Uuid.v4NoDashes();
-      store.add(id, uri: uri, payload: body);
+      final scrubbed = Scrubber.scrubMap(body, filter: options.keyFilter);
+      final onDisk = _capToBudget(scrubbed, uri);
+      try {
+        store.add(id, uri: uri, payload: onDisk);
+      } on Object catch (e) {
+        // Write failed (disk full or not writable, a custom store that
+        // throws): not persisted, but the event still leaves right away like
+        // a send without an offline copy (CYDA-32).
+        _recordPersistFailure(e);
+        _sendOnce(onDisk, uri);
+        return;
+      }
       stats.increment(StatKey.persisted);
-      final onDisk = Scrubber.scrubMap(body);
       final accepted = _worker.perform(() async {
         final status = await _transport.send(onDisk, uri: uri);
         _settlePersisted(store, id, status);
@@ -559,11 +584,39 @@ class CloseYourItClient {
     // Non-persisted send (metrics/logs/events without an offline queue): it does not
     // go through [_settlePersisted], so we record the reason for a permanent
     // rejection here from the status, otherwise it would stay a plain failed.
+    // These payloads were scrubbed when the event was built and the transport
+    // only encodes them: the budget is the last change before the wire, so the
+    // size measured here is exactly the size sent.
+    _sendOnce(_capToBudget(body, uri), uri);
+  }
+
+  /// Single send of [body] to [uri], without an offline copy: a permanent
+  /// rejection is recorded from the status.
+  void _sendOnce(Map<String, Object?> body, Uri uri) {
     final accepted = _worker.perform(() async {
       final status = await _transport.send(body, uri: uri);
       _recordRejectionReason(status);
     });
     if (accepted) stats.increment(StatKey.enqueued);
+  }
+
+  /// The offline store could not write the event: counted with its own
+  /// reason, never as persisted. The debug warning names only the error type
+  /// (its text may carry a path).
+  void _recordPersistFailure(Object error) {
+    stats.recordDrop(DropReason.persistFailed);
+    if (options.debug) {
+      debugPrint('[closeyourit] offline store write failed '
+          '(${error.runtimeType}): event sent without an offline copy');
+    }
+  }
+
+  /// Brings [payload] under the byte budget of its channel (CYDA-40): errors
+  /// and messages keep their identity and the crash; metrics, performance
+  /// issues and usage windows get the generic net.
+  Map<String, Object?> _capToBudget(Map<String, Object?> payload, Uri uri) {
+    if (uri == _eventsUri) return PayloadBudget.capEvent(payload);
+    return PayloadBudget.capGeneric(payload);
   }
 
   /// Records the structured reason for the backend's **permanent** rejection of a
@@ -600,8 +653,11 @@ class CloseYourItClient {
     _persistedThisSession.clear();
     for (final event in pending) {
       if (inFlight.contains(event.id)) continue;
+      // Records saved by earlier versions may be over the byte budget
+      // (CYDA-40): reduce them now instead of having them rejected and dropped.
+      final payload = PayloadBudget.capEvent(event.payload);
       final accepted = _worker.perform(() async {
-        final status = await _transport.send(event.payload, uri: event.uri);
+        final status = await _transport.send(payload, uri: event.uri);
         _settlePersisted(store, event.id, status);
       });
       if (accepted) stats.increment(StatKey.replayed);
@@ -705,11 +761,11 @@ class CloseYourItClient {
       payloads = kept;
       if (payloads.isEmpty) return;
     }
-    // The backend rejects batches over logsMaxBatch (413): split into sequential
-    // sends of ≤ logsMaxBatch so no log is lost.
-    for (var start = 0; start < payloads.length; start += logsMaxBatch) {
-      final end = min(start + logsMaxBatch, payloads.length);
-      final chunk = payloads.sublist(start, end);
+    // The backend rejects batches over logsMaxBatch or over the byte budget
+    // (413): oversized logs are reduced and the batch is split into sequential
+    // sends of ≤ logsMaxBatch logs and ≤ the byte budget, so no log is lost
+    // (CYDA-40).
+    for (final chunk in PayloadBudget.chunkLogBatch(payloads)) {
       final accepted = _worker.perform(() async {
         final status = await _transport.send(chunk, uri: options.logsUri);
         _recordRejectionReason(status);
@@ -735,13 +791,29 @@ class CloseYourItClient {
     return _random() < rate;
   }
 
+  /// Values an [Expando] rejects: strings, numbers, booleans and records
+  /// (`throw (404, 'not found')`). They are never deduplicated: two equal
+  /// records thrown apart are distinct errors, not the same instance.
   bool _canMark(Object error) =>
-      error is! String && error is! num && error is! bool;
+      error is! String && error is! num && error is! bool && error is! Record;
 
-  bool _alreadyCaptured(Object error) =>
-      _canMark(error) && _captured[error] == true;
+  /// Any other value the [Expando] rejects is treated as not captured, so the
+  /// error is still reported instead of throwing back into the app.
+  bool _alreadyCaptured(Object error) {
+    if (!_canMark(error)) return false;
+    try {
+      return _captured[error] == true;
+    } on ArgumentError {
+      return false;
+    }
+  }
 
   void _markCaptured(Object error) {
-    if (_canMark(error)) _captured[error] = true;
+    if (!_canMark(error)) return;
+    try {
+      _captured[error] = true;
+    } on ArgumentError {
+      // Not markable: the error stays reportable, only dedup is skipped.
+    }
   }
 }

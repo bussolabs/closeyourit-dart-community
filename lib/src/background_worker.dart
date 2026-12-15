@@ -43,7 +43,8 @@ class BackgroundWorker {
       try {
         await task();
       } on Object {
-        // Silent telemetry: never propagate.
+        // Silent telemetry: never propagate. The transport records its own
+        // failures, unencodable payloads included (CYDA-32).
       } finally {
         _pending.remove(future);
       }

@@ -1,0 +1,6 @@
+54f14584e0c32537df4281817d5d2c1e4dcdd6c17c0a11839aabdf638578e981  ./README.md
+a574a7548c523899aad167be562145518fd88a9be18f08b007c01f7455e5a75e  ./fixtures/keys.json
+573b0241435872f329fbdcebed4a7a998563cb32e8f32d2da1d17b8ea0cebeb2  ./fixtures/messages.json
+60a4a48d9af634b619a979562b529dee2bc66999c1549a105724d409e046b5ec  ./manifest.json
+1d46f2ebeb607fb34fb7a2b3124e55c7b08dfbb71e5f96ffbb1d3f141c88ebd6  ./secret_scrubbing_cases.json
+a55de0cdefd481b6a1b1fa12af16360cdf8b4b6d5c177d61733c8ce4808aa53c  ./secret_scrubbing_manifest.json

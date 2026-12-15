@@ -108,6 +108,8 @@ Future<void> exercisePublicIngest() async {
     await failing.close();
   }
 
+  // The SDK brings oversized payloads under its byte budget (CYDA-40): the
+  // padded metric arrives, trimmed and marked, instead of being rejected.
   final largeWire = ObservedClient();
   final large = client(largeWire,
       beforeSend: (payload) =>
@@ -115,8 +117,8 @@ Future<void> exercisePublicIngest() async {
   addTearDown(large.close);
   await large.measure('oversized-measure', () => 1);
   await large.flush();
-  expect(largeWire.statuses, [413]);
-  expect(large.stats.drops(DropReason.tooLarge), 1);
+  expect(largeWire.statuses, [202]);
+  expect(large.stats.drops(DropReason.tooLarge), 0);
   await large.close();
 
   // The SDK splits log batches at 1000. Exercise the real server rejection

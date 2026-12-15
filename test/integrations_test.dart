@@ -288,6 +288,97 @@ void main() {
       expect((repeated.single as Map)['query_count'], 3);
     });
 
+    group('repeated_http window keys (CYDA-33)', () {
+      CloseYourItOptions opts({bool detect = true, int threshold = 5}) {
+        return CloseYourItOptions(
+          endpointUrl: 'https://www.closeyour.it',
+          token: 'cyi_t',
+          projectId: 'p1',
+          detectPerformanceIssues: detect,
+          slowExternalThresholdMs: 1 << 30, // no slow_external_http here
+          repeatedHttpThreshold: threshold,
+          repeatedHttpWindowMs: 5000,
+        );
+      }
+
+      // Letters only: digit runs would be templated into the same `<n>` key.
+      String alphaPath(int i) {
+        final letters = StringBuffer();
+        var n = i;
+        do {
+          letters.writeCharCode(0x61 + n % 26);
+          n ~/= 26;
+        } while (n > 0);
+        return '/v1/res/$letters';
+      }
+
+      Dio dioWith(CloseYourItDioInterceptor interceptor) {
+        return Dio()
+          ..httpClientAdapter =
+              _FakeAdapter((_) async => ResponseBody.fromString('{}', 200))
+          ..interceptors.add(interceptor);
+      }
+
+      bool isRepeated(dynamic b) => (b as Map)['subtype'] == 'repeated_http';
+
+      test('stale keys are dropped on the next recorded call', () async {
+        final h = _Harness(options: opts());
+        var now = 1000;
+        final interceptor =
+            CloseYourItDioInterceptor(client: h.client, nowMs: () => now);
+        final dio = dioWith(interceptor);
+
+        for (var i = 0; i < 1000; i++) {
+          await dio.get<dynamic>('https://api.x.it${alphaPath(i)}');
+        }
+        expect(interceptor.trackedKeyCount, greaterThan(1));
+
+        // Idle time alone sweeps nothing: the sweep runs on the next call.
+        now += 5001;
+        expect(interceptor.trackedKeyCount, greaterThan(1));
+
+        await dio.get<dynamic>('https://api.x.it/v1/res/latest');
+        expect(interceptor.trackedKeyCount, 1);
+      });
+
+      test('300 keys at one instant → 256 most recent kept', () async {
+        final h = _Harness(options: opts(threshold: 2));
+        final interceptor =
+            CloseYourItDioInterceptor(client: h.client, nowMs: () => 1000);
+        final dio = dioWith(interceptor);
+
+        for (var i = 0; i < 300; i++) {
+          await dio.get<dynamic>('https://api.x.it${alphaPath(i)}');
+        }
+        expect(interceptor.trackedKeyCount, 256);
+
+        // A recent key still has its hit: a second call crosses the threshold.
+        await dio.get<dynamic>('https://api.x.it${alphaPath(299)}');
+        await h.client.flush();
+        expect(h.bodies.where(isRepeated).length, 1);
+
+        // The least recently used key was evicted: its count restarts at 1.
+        await dio.get<dynamic>('https://api.x.it${alphaPath(0)}');
+        await h.client.flush();
+        expect(h.bodies.where(isRepeated).length, 1);
+        expect(interceptor.trackedKeyCount, 256);
+      });
+
+      test('detection OFF → no key tracked and no verdict', () async {
+        final h = _Harness(options: opts(detect: false));
+        final interceptor =
+            CloseYourItDioInterceptor(client: h.client, nowMs: () => 1000);
+        final dio = dioWith(interceptor);
+
+        for (var i = 0; i < 50; i++) {
+          await dio.get<dynamic>('https://api.x.it${alphaPath(i % 5)}');
+        }
+        await h.client.flush();
+        expect(interceptor.trackedKeyCount, 0);
+        expect(h.bodies.where(isRepeated), isEmpty);
+      });
+    });
+
     test('onError 5xx: the request context filters sensitive headers',
         () async {
       final h = _Harness();
@@ -389,6 +480,46 @@ void main() {
           .toList();
       expect(urls,
           everyElement('https://api.x.it/orders?token=[FILTERED]&page=2'));
+    });
+
+    test(
+        'filterParameters: query parameters and allowed headers named by the '
+        'app are redacted too (CYDA-37)', () async {
+      final h = _Harness(
+        options: CloseYourItOptions(
+          endpointUrl: 'https://www.closeyour.it',
+          token: 'cyi_t',
+          projectId: 'p1',
+          sendPii: true,
+          requestHeaderAllowlist: const ['Accept', 'X-Customer-Code'],
+          filterParameters: const ['customer_code'],
+        ),
+      );
+      final dio = buildDio(
+        h,
+        _FakeAdapter((_) async => ResponseBody.fromString('{}', 500)),
+      );
+      try {
+        await dio.get<dynamic>(
+          'https://api.x.it/orders?customerCode=C-42&page=2',
+          options: Options(headers: {
+            'Accept': 'application/json',
+            'X-Customer-Code': 'C-42',
+          }),
+        );
+      } on DioException {
+        // expected
+      }
+      await h.client.flush();
+
+      final body = h.bodies.single as Map;
+      expect(jsonEncode(body), isNot(contains('C-42')));
+      final request = body['request'] as Map<String, Object?>;
+      expect(request['url'],
+          'https://api.x.it/orders?customerCode=[FILTERED]&page=2');
+      final headers = request['headers']! as Map<String, Object?>;
+      expect(headers.containsKey('Accept'), isTrue);
+      expect(headers.containsKey('X-Customer-Code'), isFalse);
     });
 
     test(

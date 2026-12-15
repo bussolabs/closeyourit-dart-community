@@ -27,10 +27,12 @@ class FileOfflineStore implements OfflineStore {
     Uri? endpoint,
     DateTime Function()? clock,
     void Function(DropReason reason)? onDrop,
+    KeyFilter filter = KeyFilter.none,
   })  : _policy = retryPolicy,
         _endpoint = endpoint,
         _clock = clock ?? _defaultClock,
-        _onDrop = onDrop;
+        _onDrop = onDrop,
+        _filter = filter;
 
   /// Schema version of the on-disk record. `1` = legacy (only
   /// `uri`/`payload`/`stored_at`, no retry state); `2` adds
@@ -65,6 +67,10 @@ class FileOfflineStore implements OfflineStore {
   /// `null` = no notification (unchanged behaviour).
   final void Function(DropReason reason)? _onDrop;
 
+  /// The app's extra sensitive keys (`CloseYourItOptions.filterParameters`),
+  /// redacted together with the built-in list before writing.
+  final KeyFilter _filter;
+
   static DateTime _defaultClock() => DateTime.now().toUtc();
 
   /// In-memory index of the pending records: id → `stored_at` (CYDA-31).
@@ -88,33 +94,38 @@ class FileOfflineStore implements OfflineStore {
     }
   }
 
+  /// Throws when the record could not be written — directory not creatable,
+  /// disk full or not writable (CYDA-32). A partial file is deleted first, so
+  /// the next [readAll] neither replays nor reports it as corrupted.
   @override
   void add(String id,
       {required Uri uri, required Map<String, Object?> payload}) {
+    _directory.createSync(recursive: true);
+    final index = _ensureIndex();
+    _evictIfNeeded(index);
+    final now = _clock();
+    final record = <String, Object?>{
+      'v': _schemaVersion,
+      'uri': uri.toString(),
+      // Scrub before writing: no plaintext secret on disk (defense in
+      // depth, independent of the upstream scope/event scrubbing).
+      'payload': Scrubber.scrubMap(payload, filter: _filter),
+      'stored_at': now.toIso8601String(),
+      // New event: 0 attempts, sendable right away (the first send starts now;
+      // backoff only spaces retries after a failure).
+      'attempt_count': 0,
+      'next_attempt_at': now.toIso8601String(),
+    };
+    final file = _fileFor(id);
     try {
-      _directory.createSync(recursive: true);
-      final index = _ensureIndex();
-      _evictIfNeeded(index);
-      final now = _clock();
-      final record = <String, Object?>{
-        'v': _schemaVersion,
-        'uri': uri.toString(),
-        // Scrub before writing: no plaintext secret on disk (defense in
-        // depth, independent of the upstream scope/event scrubbing).
-        'payload': Scrubber.scrubMap(payload),
-        'stored_at': now.toIso8601String(),
-        // New event: 0 attempts, sendable right away (the first send starts now;
-        // backoff only spaces retries after a failure).
-        'attempt_count': 0,
-        'next_attempt_at': now.toIso8601String(),
-      };
       // flush: true → the bytes reach the disk before returning (durability
       // even if the process dies right after).
-      _fileFor(id).writeAsStringSync(jsonEncode(record), flush: true);
-      index[id] = now;
+      file.writeAsStringSync(jsonEncode(record), flush: true);
     } on Object {
-      // Best-effort persistence: never throw (telemetry does not crash the host).
+      _deleteQuietly(file);
+      rethrow;
     }
+    index[id] = now;
   }
 
   @override

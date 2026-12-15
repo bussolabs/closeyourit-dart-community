@@ -102,6 +102,7 @@ abstract final class CloseYourIt {
         maxEvents: options.maxPersistedEvents,
         endpoint: host != null && host.isNotEmpty ? options.eventsUri : null,
         onDrop: stats!.recordDrop,
+        filter: options.keyFilter,
       );
     }
 

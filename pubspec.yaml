@@ -1,6 +1,6 @@
 name: closeyourit
 description: "Client Dart/Flutter per CloseYourIt — errori, metriche e logs verso il backend di osservabilità interno."
-version: 0.10.1
+version: 0.13.0
 homepage: https://closeyour.it/docs/sdk-dart
 repository: https://github.com/bussolabs/closeyourit-dart-community
 

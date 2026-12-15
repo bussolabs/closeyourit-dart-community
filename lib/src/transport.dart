@@ -12,10 +12,13 @@ import 'version.dart';
 /// - **Public DSN** (when [publicKey] is set, for distributed apps):
 ///   the (non-secret) key travels as the `?sentry_key=…` query, never a header;
 ///   so it stays CORS-safe and an inspected package does not expose a Bearer.
-/// - **Bearer** (server-side): `Authorization: Bearer <token>`, sent only
-///   to the same origin authority — same host (or www variant), same
-///   port, no https→http downgrade — never hand the secret to an
-///   untrusted service after a redirect.
+/// - **Bearer** (server-side): `Authorization: Bearer <token>`.
+///
+/// In both modes a redirect is followed only within the **same origin
+/// authority** — same host (or www variant), same port, no https→http
+/// downgrade (CYDA-29). Any other redirect stops the send: neither the payload
+/// nor the credential is ever handed to an untrusted service, nor sent in
+/// clear text.
 ///
 /// Unchanged guarantees: **never throws** (telemetry must not crash
 /// the host), follows up to [maxRedirects] redirects preserving the POST
@@ -74,7 +77,17 @@ class Transport {
       onDebug?.call('send skipped: transport closed');
       return null;
     }
-    final body = jsonEncode(payload);
+    final String body;
+    try {
+      body = jsonEncode(payload);
+    } on Object catch (error) {
+      // A payload JSON cannot encode never reaches the network: count it
+      // instead of letting the error escape the send (CYDA-32).
+      stats.recordDrop(DropReason.encodeFailed);
+      onDebug?.call('send skipped: payload not encodable as JSON '
+          '(${error.runtimeType})');
+      return null;
+    }
     final usesDsn = _dsnKey.isNotEmpty;
     final origin = uri;
     var current = uri;
@@ -91,17 +104,16 @@ class Transport {
         }
 
         // Public DSN: the key travels as a query, re-applied on every hop
-        // (a redirect with an absolute path loses the query). It is not a secret,
-        // it can follow the redirect without the Bearer precautions.
+        // (a redirect with an absolute path loses the query).
         if (usesDsn) current = _withSentryKey(current);
 
         final headers = <String, String>{
           'Content-Type': 'application/json',
           'User-Agent': '$closeYourItSdkName/$closeYourItSdkVersion',
         };
-        // Bearer only in server mode (no publicKey) and never re-sent
-        // after a redirect to a different host (or an https→http downgrade):
-        // the secret must never be handed to an untrusted host.
+        // Bearer only in server mode (no publicKey). Every hop is on the origin
+        // authority (foreign redirects stop the send below); the check stays
+        // as a second guard so the secret never reaches an untrusted host.
         if (!usesDsn && _sameAuthority(origin, current)) {
           headers['Authorization'] = 'Bearer $token';
         }
@@ -117,9 +129,24 @@ class Transport {
         final isRedirect = status >= 300 && status < 400;
         final location = streamed.headers['location'];
         if (isRedirect && location != null && redirects < maxRedirects) {
+          final next = current.resolve(location);
+          // A redirect off the origin authority (other host, other port or
+          // https→http downgrade) is not followed: the payload would reach a
+          // service it was not meant for. It ends like an exhausted redirect
+          // chain — the 3xx is the outcome, counted as failed.
+          if (!_sameAuthority(origin, next)) {
+            stats.increment(StatKey.failed);
+            await _consumeBody(streamed, _remaining(elapsed));
+            onDebug?.call('send stopped: redirect with status $status from '
+                '${_authority(origin)} to ${_authority(next)} refused, the '
+                'payload is only sent to the same host (or its www variant), '
+                'same port, without an https→http downgrade; configure the '
+                'final endpoint URL');
+            return status;
+          }
           await _consumeBody(streamed, _remaining(elapsed),
               timeoutIsFailure: true);
-          current = current.resolve(location);
+          current = next;
           continue;
         }
 
@@ -167,8 +194,8 @@ class Transport {
     });
   }
 
-  /// The Bearer is re-sent only if the redirect stays on the **same
-  /// authority** as the origin: same host (or its www variant), no
+  /// A redirect is followed (and the Bearer re-sent) only if it stays on the
+  /// **same authority** as the origin: same host (or its www variant), no
   /// https→http downgrade and **same effective port**. The host name alone
   /// is not enough: a different service answers on a different port, and it
   /// would end up holding a token that was not meant for it (CYDA-25).
@@ -194,6 +221,10 @@ class Transport {
         onDefaultPort(origin) &&
         onDefaultPort(target);
   }
+
+  /// `scheme://host:port` of [u], for diagnostics: never the path or the query,
+  /// which may carry the `sentry_key`.
+  String _authority(Uri u) => '${u.scheme}://${u.host}:${u.port}';
 
   /// What is left of the send budget, never negative: [Duration.zero] means
   /// expired.
