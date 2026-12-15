@@ -5,6 +5,12 @@ versioni [SemVer](https://semver.org/lang/it/).
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-15
+
+### Corretto
+
+- La compilazione di verifica dell’esempio iOS usa iOS 15 per Runner e Pods su Xcode 27. I requisiti delle app che usano il pacchetto restano invariati.
+
 ## [0.13.0] - 2026-12-15
 
 ### Modificato
