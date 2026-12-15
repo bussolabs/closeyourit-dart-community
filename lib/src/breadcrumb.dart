@@ -1,3 +1,4 @@
+import 'guard.dart';
 import 'scrubber.dart';
 
 /// Single history entry (breadcrumb), in Sentry format.
@@ -15,9 +16,13 @@ class Breadcrumb {
     DateTime? timestamp,
     KeyFilter filter = KeyFilter.none,
   })  : timestamp = (timestamp ?? DateTime.now()).toUtc(),
-        data = (data == null || data.isEmpty)
-            ? null
-            : Scrubber.scrubMap(data, filter: filter);
+        data = SdkGuard.value<Map<String, Object?>?>(
+          'breadcrumb data',
+          () => (data == null || data.isEmpty)
+              ? null
+              : Scrubber.scrubMap(data, filter: filter),
+          () => null,
+        );
 
   /// Event instant (UTC).
   final DateTime timestamp;

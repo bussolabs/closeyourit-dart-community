@@ -67,7 +67,8 @@ void main() {
     test('lists names to hide and to keep, and texts, with unique ids', () {
       expect(keys.where((item) => item['sensitive'] == true), isNotEmpty);
       expect(keys.where((item) => item['sensitive'] == false), isNotEmpty);
-      expect(messages, isNotEmpty);
+      expect(keys, hasLength(106));
+      expect(messages, hasLength(36));
       final ids = [...keys, ...messages].map((item) => item['id']).toList();
       expect(ids.toSet().length, ids.length);
     });
@@ -82,7 +83,12 @@ void main() {
       test('$id: "$key" is $verdict', () {
         expect(Scrubber.isSensitiveKey(key), sensitive);
         final scrubbed = Scrubber.scrubMap(<String, Object?>{key: 'value'});
-        expect(scrubbed[key], sensitive ? Scrubber.filtered : 'value');
+        final expected = sensitive ? Scrubber.filtered : 'value';
+        expect(scrubbed[key], expected);
+        expect(Scrubber.scrubMessage('$key=value'), '$key=$expected');
+        expect(Scrubber.scrubMessage('$key: value'), '$key: $expected');
+        expect(
+            Scrubber.scrubMessage('{"$key":"value"}'), '{"$key":"$expected"}');
       });
     }
   });
@@ -91,7 +97,9 @@ void main() {
     for (final item in messages) {
       test(item['id'] as String, () {
         final input = item['input'] as String;
-        expect(Scrubber.scrubMessage(input), item['expected']);
+        final actual = Scrubber.scrubMessage(input);
+        expect(actual, item['expected']);
+        expect(Scrubber.scrubMessage(actual), actual);
       });
     }
   });

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:connectivity_plus/connectivity_plus.dart';
 
 import '../client.dart';
+import '../guard.dart';
 import '../close_your_it.dart';
 
 /// Network connectivity type, synthetic and stable — the only data recorded
@@ -123,12 +124,14 @@ class CloseYourItConnectivityObserver {
   /// Subscribes to connectivity changes and also emits the initial state
   /// breadcrumb. No-op if `captureConnectivityBreadcrumbs` is OFF or the client
   /// is missing. A stream error (permissions/plugin) is swallowed.
-  void install() {
+  void install() => SdkGuard.run('connectivity install', _install);
+
+  void _install() {
     final client = _client;
     if (client == null || !client.options.captureConnectivityBreadcrumbs) {
       return;
     }
-    _subscription = _source.onChange.listen(_handle, onError: (Object _) {});
+    _subscription = _source.onChange.listen(_onChange, onError: (Object _) {});
     unawaited(_seedInitial());
   }
 
@@ -137,8 +140,11 @@ class CloseYourItConnectivityObserver {
     _window?.cancel();
     _window = null;
     _pending = null;
-    await _subscription?.cancel();
+    final subscription = _subscription;
     _subscription = null;
+    if (subscription != null) {
+      await SdkGuard.runAsync('connectivity dispose', subscription.cancel);
+    }
   }
 
   /// Emits the initial state breadcrumb — but **only** if no real event has
@@ -147,9 +153,23 @@ class CloseYourItConnectivityObserver {
   /// state is stale and must be ignored, so it is not recorded out of order as
   /// if it were the latest.
   Future<void> _seedInitial() async {
-    final initial = await _source.current();
-    if (_lastEmitted != null || _window != null) return;
-    _handle(initial);
+    try {
+      final initial = await _source.current();
+      if (_lastEmitted != null || _window != null) return;
+      _handle(initial);
+    } on Object {
+      // A custom source that throws: no initial breadcrumb, nothing escapes.
+    }
+  }
+
+  /// Stream events and window timers run outside any app call: an error here
+  /// must never reach the app's zone.
+  void _onChange(CloseYourItConnectivity status) {
+    try {
+      _handle(status);
+    } on Object {
+      // Telemetry never surfaces errors to the app.
+    }
   }
 
   void _handle(CloseYourItConnectivity status) {
@@ -181,8 +201,12 @@ class CloseYourItConnectivityObserver {
     final pending = _pending;
     _pending = null;
     if (pending != null && pending != _lastEmitted) {
-      _emit(client, pending); // trailing: the settled state after flapping
-      _openWindow(client, client.options.breadcrumbThrottleMs);
+      try {
+        _emit(client, pending); // trailing: the settled state after flapping
+        _openWindow(client, client.options.breadcrumbThrottleMs);
+      } on Object {
+        // The timer runs outside any app call: nothing may escape it.
+      }
     }
   }
 

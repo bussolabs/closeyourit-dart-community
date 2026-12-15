@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 
 import '../breadcrumb_throttle.dart';
 import '../client.dart';
+import '../guard.dart';
 import '../close_your_it.dart';
 
 /// Wraps the app (or a subtree) and records a synthetic breadcrumb on every
@@ -57,20 +58,23 @@ class _CloseYourItUserInteractionState
   }
 
   void _onPointerDown(PointerDownEvent event) {
-    final client = widget.client ?? CloseYourIt.client;
-    if (client == null || !client.options.captureTapBreadcrumbs) return;
+    SdkGuard.run('tap breadcrumb', () {
+      final client = widget.client ?? CloseYourIt.client;
+      if (client == null || !client.options.captureTapBreadcrumbs) return;
 
-    final throttle = _throttle ??=
-        BreadcrumbThrottle(minIntervalMs: client.options.breadcrumbThrottleMs);
-    final now = (widget.nowMs ?? () => DateTime.now().millisecondsSinceEpoch)();
-    if (!throttle.allow(now)) return;
+      final throttle = _throttle ??= BreadcrumbThrottle(
+          minIntervalMs: client.options.breadcrumbThrottleMs);
+      final now =
+          (widget.nowMs ?? () => DateTime.now().millisecondsSinceEpoch)();
+      if (!throttle.allow(now)) return;
 
-    final route = client.currentRoute;
-    client.addBreadcrumb(
-      message: 'tap',
-      category: 'ui.tap',
-      type: 'user',
-      data: {if (route != null) 'route': route},
-    );
+      final route = client.currentRoute;
+      client.addBreadcrumb(
+        message: 'tap',
+        category: 'ui.tap',
+        type: 'user',
+        data: {if (route != null) 'route': route},
+      );
+    });
   }
 }

@@ -1,4 +1,5 @@
 import '../client.dart';
+import '../guard.dart';
 
 /// Unhandled error propagated by an isolate, captured through the
 /// `Isolate.addErrorListener` / `Isolate.spawn(onError:)` protocol. The message
@@ -23,16 +24,18 @@ class IsolateError implements Exception {
 /// Robust to malformed messages (ignored). Shared by the listener on the
 /// current isolate and by the `onError` use of a spawned isolate.
 void handleIsolateError(CloseYourItClient client, Object? message) {
-  if (message is! List || message.length != 2) return;
-  final error = message[0]?.toString();
-  if (error == null || error.isEmpty) return;
-  final traceStr = message[1]?.toString();
-  final stack = (traceStr == null || traceStr.isEmpty)
-      ? StackTrace.empty
-      : StackTrace.fromString(traceStr);
-  client.captureException(
-    IsolateError(error),
-    stackTrace: stack,
-    level: 'fatal',
-  );
+  SdkGuard.run('isolate capture', () {
+    if (message is! List || message.length != 2) return;
+    final error = message[0]?.toString();
+    if (error == null || error.isEmpty) return;
+    final traceStr = message[1]?.toString();
+    final stack = (traceStr == null || traceStr.isEmpty)
+        ? StackTrace.empty
+        : StackTrace.fromString(traceStr);
+    client.captureException(
+      IsolateError(error),
+      stackTrace: stack,
+      level: 'fatal',
+    );
+  });
 }

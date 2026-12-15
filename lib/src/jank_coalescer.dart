@@ -75,14 +75,20 @@ class JankCoalescer {
     final window = _windows.remove(route);
     if (window == null) return;
     window.timer?.cancel();
-    onFlush(
-      JankRollup(
-        route: window.route,
-        frames: window.frames,
-        worstMs: window.worstMs,
-        avgMs: window.sumMs / window.frames,
-      ),
-    );
+    // The window timer runs outside any app call, and [flush] must emit every
+    // route: an error in [onFlush] is absorbed here, the window is already gone.
+    try {
+      onFlush(
+        JankRollup(
+          route: window.route,
+          frames: window.frames,
+          worstMs: window.worstMs,
+          avgMs: window.sumMs / window.frames,
+        ),
+      );
+    } on Object {
+      // Telemetry never surfaces errors to the app.
+    }
   }
 }
 

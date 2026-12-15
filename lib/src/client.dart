@@ -11,6 +11,7 @@ import 'events/log_event.dart';
 import 'events/message_event.dart';
 import 'events/metric_event.dart';
 import 'events/performance_issue_event.dart';
+import 'guard.dart';
 import 'jank_coalescer.dart';
 import 'log_buffer.dart';
 import 'log_level.dart';
@@ -57,13 +58,13 @@ class CloseYourItClient {
         BackgroundWorker(stats: this.stats, maxQueue: options.maxQueue);
     _logBuffer = logBuffer ??
         LogBuffer(
-          onFlush: _flushLogs,
+          onFlush: (batch) => _guard('logs flush', () => _flushLogs(batch)),
           batchSize: options.logsBatchSize,
           flushInterval: options.logsFlushInterval,
         );
     _jankCoalescer = JankCoalescer(
       windowMs: options.jankWindowMs,
-      onFlush: _emitJankRollup,
+      onFlush: (r) => _guard('jank flush', () => _emitJankRollup(r)),
     );
   }
 
@@ -74,7 +75,8 @@ class CloseYourItClient {
   String? releaseOverride;
 
   /// Effective release of events: options.release, otherwise the derived one.
-  String? get effectiveRelease => options.release ?? releaseOverride;
+  String? get effectiveRelease => _guardValue('effectiveRelease',
+      () => options.release ?? releaseOverride, () => releaseOverride);
 
   /// URI of error/message events depending on the credential: the Sentry drop-in
   /// `…/api/{id}/store` with the [CloseYourItOptions.publicKey] (distributed apps),
@@ -163,82 +165,96 @@ class CloseYourItClient {
     Map<String, Object?>? contexts,
     List<String> inAppPackages = const [],
   }) {
-    if (!options.isEnabled) return;
-    if (options.isExcluded(error)) {
-      stats.recordDrop(DropReason.excluded);
-      return;
-    }
-    if (_alreadyCaptured(error)) {
-      stats.recordDrop(DropReason.duplicate);
-      return;
-    }
-    _markCaptured(error);
-    if (!_sampled(options.sampleRate)) {
-      stats.recordDrop(DropReason.sampled);
-      return;
-    }
+    _guard('captureException', () {
+      if (!options.isEnabled) return;
+      if (options.isExcluded(error)) {
+        stats.recordDrop(DropReason.excluded);
+        return;
+      }
+      if (_alreadyCaptured(error)) {
+        stats.recordDrop(DropReason.duplicate);
+        return;
+      }
+      _markCaptured(error);
+      if (!_sampled(options.sampleRate)) {
+        stats.recordDrop(DropReason.sampled);
+        return;
+      }
 
-    final event = ErrorEvent.fromError(
-      error,
-      stackTrace,
-      environment: options.environment,
-      release: effectiveRelease,
-      handled: handled,
-      level: level,
-      scopeHash: _scopeHash(),
-      traceId: scope.ensureTraceId(),
-      request: request,
-      contexts: contexts,
-      inAppPackages: inAppPackages,
-    );
-    // persist: errors are the crash that closes the app — they go to disk before
-    // sending so they survive crashes/offline (Crashlytics pattern).
-    _enqueue(event.toJson(), _eventsUri, persist: true);
+      final event = ErrorEvent.fromError(
+        error,
+        stackTrace,
+        environment: options.environment,
+        release: effectiveRelease,
+        handled: handled,
+        level: level,
+        scopeHash: _scopeHash(),
+        traceId: scope.ensureTraceId(),
+        request: request,
+        contexts: contexts,
+        inAppPackages: inAppPackages,
+      );
+      // persist: errors are the crash that closes the app — they go to disk before
+      // sending so they survive crashes/offline (Crashlytics pattern).
+      _enqueue(event.toJson(), _eventsUri, persist: true);
+    });
   }
 
   /// Captures a diagnostic message.
   void captureMessage(String message, {String level = 'info'}) {
-    if (!options.isEnabled) return;
-    if (!_sampled(options.sampleRate)) {
-      stats.recordDrop(DropReason.sampled);
-      return;
-    }
+    _guard('captureMessage', () {
+      if (!options.isEnabled) return;
+      if (!_sampled(options.sampleRate)) {
+        stats.recordDrop(DropReason.sampled);
+        return;
+      }
 
-    final event = MessageEvent(
-      message: message,
-      environment: options.environment,
-      release: effectiveRelease,
-      level: level,
-      scopeHash: _scopeHash(),
-      traceId: scope.ensureTraceId(),
-    );
-    _enqueue(event.toJson(), _eventsUri, persist: true);
+      final event = MessageEvent(
+        message: message,
+        environment: options.environment,
+        release: effectiveRelease,
+        level: level,
+        scopeHash: _scopeHash(),
+        traceId: scope.ensureTraceId(),
+      );
+      _enqueue(event.toJson(), _eventsUri, persist: true);
+    });
   }
 
   // ---------------------------------------------------------------- metrics
 
   /// Measures the duration of [body]; emits a `slow_method` metric if ≥ threshold.
   /// It records even if [body] throws (the metric is in the `finally`).
+  ///
+  /// [body] is the app's code: its error reaches the caller unchanged. Only the
+  /// SDK's own work (timing, the metric) goes through the guard, so a failure
+  /// there never replaces the value or the error of [body].
   Future<T> measure<T>(String label, FutureOr<T> Function() body) async {
-    if (!options.isEnabled) return body();
+    if (!_guardValue('measure', () => options.isEnabled, () => false)) {
+      return body();
+    }
     final sw = Stopwatch()..start();
     try {
       return await body();
     } finally {
       sw.stop();
-      final ms = sw.elapsedMicroseconds / 1000.0;
-      if (ms >= options.slowMethodThresholdMs) {
-        _enqueue(
-          MetricEvent(
-                  label: label,
-                  durationMs: ms,
-                  environment: options.environment,
-                  traceId: scope.ensureTraceId())
-              .toJson(),
-          options.metricsUri,
-        );
-      }
+      _guard('measure', () => _recordMeasure(label, sw));
     }
+  }
+
+  /// Enqueues the `slow_method` metric of a [measure] if over the threshold.
+  void _recordMeasure(String label, Stopwatch sw) {
+    final ms = sw.elapsedMicroseconds / 1000.0;
+    if (ms < options.slowMethodThresholdMs) return;
+    _enqueue(
+      MetricEvent(
+              label: label,
+              durationMs: ms,
+              environment: options.environment,
+              traceId: scope.ensureTraceId())
+          .toJson(),
+      options.metricsUri,
+    );
   }
 
   /// Records an external HTTP call (from the Dio interceptor): if the duration
@@ -250,24 +266,26 @@ class CloseYourItClient {
     required String path,
     required double durationMs,
   }) {
-    if (!options.isEnabled) return;
-    if (!options.detectPerformanceIssues || !options.captureExternalHttp) {
-      return;
-    }
-    if (durationMs < options.slowExternalThresholdMs) return;
-    if (host.isEmpty || host == options.endpointHost) return;
+    _guard('recordExternalHttp', () {
+      if (!options.isEnabled) return;
+      if (!options.detectPerformanceIssues || !options.captureExternalHttp) {
+        return;
+      }
+      if (durationMs < options.slowExternalThresholdMs) return;
+      if (host.isEmpty || host == options.endpointHost) return;
 
-    _enqueue(
-      PerformanceIssueEvent(
-        subtype: 'slow_external_http',
-        durationMs: durationMs,
-        environment: options.environment,
-        traceId: scope.ensureTraceId(),
-        httpHost: host,
-        httpUrl: path,
-      ).toJson(),
-      options.metricsUri,
-    );
+      _enqueue(
+        PerformanceIssueEvent(
+          subtype: 'slow_external_http',
+          durationMs: durationMs,
+          environment: options.environment,
+          traceId: scope.ensureTraceId(),
+          httpHost: host,
+          httpUrl: path,
+        ).toJson(),
+        options.metricsUri,
+      );
+    });
   }
 
   /// Emits a `repeated_http` verdict (N identical calls in the window =
@@ -277,24 +295,26 @@ class CloseYourItClient {
     required String path,
     required int count,
   }) {
-    if (!options.isEnabled) return;
-    if (!options.detectPerformanceIssues || !options.captureExternalHttp) {
-      return;
-    }
-    if (host.isEmpty || host == options.endpointHost) return;
+    _guard('recordRepeatedHttp', () {
+      if (!options.isEnabled) return;
+      if (!options.detectPerformanceIssues || !options.captureExternalHttp) {
+        return;
+      }
+      if (host.isEmpty || host == options.endpointHost) return;
 
-    _enqueue(
-      PerformanceIssueEvent(
-        subtype: 'repeated_http',
-        durationMs: 0,
-        environment: options.environment,
-        traceId: scope.ensureTraceId(),
-        httpHost: host,
-        httpUrl: path,
-        queryCount: count,
-      ).toJson(),
-      options.metricsUri,
-    );
+      _enqueue(
+        PerformanceIssueEvent(
+          subtype: 'repeated_http',
+          durationMs: 0,
+          environment: options.environment,
+          traceId: scope.ensureTraceId(),
+          httpHost: host,
+          httpUrl: path,
+          queryCount: count,
+        ).toJson(),
+        options.metricsUri,
+      );
+    });
   }
 
   /// Records an over-budget frame for `jank` coalescing. Instead of one
@@ -309,11 +329,13 @@ class CloseYourItClient {
   /// a verdict with the route omitted: so "screenless" jank stays a
   /// dedicated group and does not collapse into a partial signature.
   void recordJank({required double frameMs, String? route}) {
-    if (!options.isEnabled) return;
-    if (!options.detectPerformanceIssues || !options.detectJank) return;
-    if (frameMs <= options.jankFrameBudgetMs) return;
+    _guard('recordJank', () {
+      if (!options.isEnabled) return;
+      if (!options.detectPerformanceIssues || !options.detectJank) return;
+      if (frameMs <= options.jankFrameBudgetMs) return;
 
-    _jankCoalescer.record(frameMs, route ?? currentRoute ?? _unknownRoute);
+      _jankCoalescer.record(frameMs, route ?? currentRoute ?? _unknownRoute);
+    });
   }
 
   /// Enqueues the aggregated `jank` verdict of a window: `duration_ms` = worst
@@ -339,21 +361,23 @@ class CloseYourItClient {
     required int count,
     required double windowMs,
   }) {
-    if (!options.isEnabled) return;
-    if (!options.detectPerformanceIssues) return;
+    _guard('recordRebuildStorm', () {
+      if (!options.isEnabled) return;
+      if (!options.detectPerformanceIssues) return;
 
-    _enqueue(
-      PerformanceIssueEvent(
-        subtype: 'rebuild_storm',
-        durationMs: windowMs,
-        environment: options.environment,
-        traceId: scope.ensureTraceId(),
-        source: widget,
-        route: currentRoute ?? _unknownRoute,
-        queryCount: count,
-      ).toJson(),
-      options.metricsUri,
-    );
+      _enqueue(
+        PerformanceIssueEvent(
+          subtype: 'rebuild_storm',
+          durationMs: windowMs,
+          environment: options.environment,
+          traceId: scope.ensureTraceId(),
+          source: widget,
+          route: currentRoute ?? _unknownRoute,
+          queryCount: count,
+        ).toJson(),
+        options.metricsUri,
+      );
+    });
   }
 
   // ------------------------------------------------------------------- logs
@@ -365,25 +389,27 @@ class CloseYourItClient {
     String? logger,
     Map<String, Object?>? attributes,
   }) {
-    if (!options.isEnabled || !options.logsEnabled) return;
-    if (!(level >= options.logsMinLevel)) return;
-    if (!_sampled(options.logsSampleRate)) {
-      stats.recordDrop(DropReason.sampled);
-      return;
-    }
+    _guard('log', () {
+      if (!options.isEnabled || !options.logsEnabled) return;
+      if (!(level >= options.logsMinLevel)) return;
+      if (!_sampled(options.logsSampleRate)) {
+        stats.recordDrop(DropReason.sampled);
+        return;
+      }
 
-    _logBuffer.add(
-      LogEvent(
-        message: message,
-        level: level,
-        environment: options.environment,
-        logger: logger,
-        release: effectiveRelease,
-        traceId: scope.ensureTraceId(),
-        attributes: attributes,
-        filter: options.keyFilter,
-      ),
-    );
+      _logBuffer.add(
+        LogEvent(
+          message: message,
+          level: level,
+          environment: options.environment,
+          logger: logger,
+          release: effectiveRelease,
+          traceId: scope.ensureTraceId(),
+          attributes: attributes,
+          filter: options.keyFilter,
+        ),
+      );
+    });
   }
 
   // -------------------------------------------------------- usage telemetry
@@ -398,7 +424,7 @@ class CloseYourItClient {
   /// is off or if the credential is the public DSN: the `usages` channel is
   /// Bearer-only (server-side). Public logs and metrics remain available.
   void recordUsage(String symbol, {String kind = 'custom'}) =>
-      _usage?.record(kind, symbol);
+      _guard('recordUsage', () => _usage?.record(kind, symbol));
 
   /// The usage registry, or `null` when usage telemetry cannot send.
   UsageRegistry? get _usage {
@@ -410,7 +436,7 @@ class CloseYourItClient {
     // flushing towards a closed transport.
     if (_closed) return null;
     return _usageRegistry ??= UsageRegistry(
-      onFlush: _flushUsage,
+      onFlush: (f) => _guard('usage flush', () => _flushUsage(f)),
       maxSymbols: options.usageMaxSymbols,
       flushInterval: options.usageFlushInterval,
     );
@@ -440,37 +466,54 @@ class CloseYourItClient {
 
   /// Sets the current user.
   void setUser(
-          {String? id, String? email, String? ipAddress, String? username}) =>
+      {String? id, String? email, String? ipAddress, String? username}) {
+    _guard('setUser', () {
       scope.setUser(
           id: id, email: email, ipAddress: ipAddress, username: username);
+    });
+  }
 
   /// Sets a tag.
-  void setTag(String key, String value) => scope.setTag(key, value);
+  void setTag(String key, String value) =>
+      _guard('setTag', () => scope.setTag(key, value));
 
   /// Adds several tags.
-  void setTags(Map<String, String> tags) => scope.setTags(tags);
+  void setTags(Map<String, String> tags) =>
+      _guard('setTags', () => scope.setTags(tags));
 
   /// Sets an extra value.
-  void setExtra(String key, Object? value) => scope.setExtra(key, value);
+  void setExtra(String key, Object? value) =>
+      _guard('setExtra', () => scope.setExtra(key, value));
 
   /// Sets a named context.
   void setContext(String key, Map<String, Object?> value) =>
-      scope.setContext(key, value);
+      _guard('setContext', () => scope.setContext(key, value));
 
   /// Sets the correlation ID.
-  void setTraceId(String? id) => scope.setTraceId(id);
+  void setTraceId(String? id) =>
+      _guard('setTraceId', () => scope.setTraceId(id));
 
   /// Starts a new logical correlation unit (new trace_id). Invoked
   /// by the `CloseYourItNavigatorObserver` on every navigation so every screen
   /// has its own trace_id — parity with the JS client's "per page". A trace
   /// pinned by hand with [setTraceId] survives navigation (it does not rotate).
-  String rotateTraceId() => scope.rotateTraceId();
+  /// If the scope cannot rotate, the current trace_id (or an empty one) is
+  /// returned.
+  String rotateTraceId() => _guardValue(
+      'rotateTraceId', () => scope.rotateTraceId(), _traceIdOrEmpty);
+
+  /// Current trace_id, or an empty one if the scope cannot be read.
+  String _traceIdOrEmpty() =>
+      _guardValue('traceId', () => scope.traceId ?? '', () => '');
 
   /// Runs [fn] on the current scope.
+  ///
+  /// [fn] is the app's code: its error reaches the caller unchanged, like the
+  /// body of [measure]. There is no SDK work here for the guard to absorb.
   void configureScope(void Function(Scope scope) fn) => fn(scope);
 
   /// Clears the scope.
-  void clearScope() => scope.clear();
+  void clearScope() => _guard('clearScope', () => scope.clear());
 
   /// Scope serialized for an event, scrubbed with the app's extra keys too.
   Map<String, Object?> _scopeHash() {
@@ -486,44 +529,60 @@ class CloseYourItClient {
     String level = 'info',
     Map<String, Object?>? data,
   }) {
-    if (!options.breadcrumbsEnabled) return;
-    scope.addBreadcrumb(
-      Breadcrumb(
-        message: message,
-        category: category,
-        type: type,
-        level: level,
-        data: data,
-        filter: options.keyFilter,
-      ),
-    );
+    _guard('addBreadcrumb', () {
+      if (!options.breadcrumbsEnabled) return;
+      scope.addBreadcrumb(
+        Breadcrumb(
+          message: message,
+          category: category,
+          type: type,
+          level: level,
+          data: data,
+          filter: options.keyFilter,
+        ),
+      );
+    });
   }
 
   // ------------------------------------------------------------ lifecycle
 
   /// Flushes the buffered logs, the pending jank rollups and usage window, then
-  /// waits for in-flight sends.
+  /// waits for in-flight sends. Every step is guarded on its own, so one that
+  /// fails does not skip the others; the future never completes with an error.
   Future<void> flush() async {
-    _logBuffer.flush();
-    _jankCoalescer.flush();
-    _usageRegistry?.flush();
-    await _worker.flush();
+    _guard('flush', () => _logBuffer.flush());
+    _guard('flush', () => _jankCoalescer.flush());
+    _guard('flush', () => _usageRegistry?.flush());
+    await _guardAsync('flush', () => _worker.flush());
   }
 
   /// Shuts down the client: flushes the pending logs, jank rollups and usage window,
-  /// waits for sends, closes the transport.
+  /// waits for sends, closes the transport. Every step is guarded on its own,
+  /// so the transport is closed even if a flush before it fails.
   Future<void> close() async {
     _closed = true;
     _replayDone = true;
     _persistedThisSession.clear();
-    _logBuffer.dispose();
-    _jankCoalescer.flush();
-    _usageRegistry?.dispose();
-    await _worker.flush();
-    _transport.close();
+    _guard('close', () => _logBuffer.dispose());
+    _guard('close', () => _jankCoalescer.flush());
+    _guard('close', () => _usageRegistry?.dispose());
+    await _guardAsync('close', () => _worker.flush());
+    _guard('close', () => _transport.close());
   }
 
   // -------------------------------------------------------------- internals
+
+  /// Runs the SDK's own [body] through the single guard ([SdkGuard]).
+  void _guard(String operation, void Function() body) =>
+      SdkGuard.run(operation, body, debug: () => options.debug);
+
+  /// Like [_guard], returning [body]'s value or, if it throws, [orElse]'s.
+  T _guardValue<T>(String operation, T Function() body, T Function() orElse) =>
+      SdkGuard.value(operation, body, orElse, debug: () => options.debug);
+
+  /// Like [_guard], for asynchronous work.
+  Future<void> _guardAsync(String operation, Future<void> Function() body) =>
+      SdkGuard.runAsync(operation, body, debug: () => options.debug);
 
   /// Sends [payload] to [uri] through `beforeSend`, the byte budget (CYDA-40)
   /// and — with [persist] and a store — the offline queue. The budget is
@@ -642,26 +701,28 @@ class CloseYourItClient {
   /// defers it until the first frame (CYDA-31): errors persisted meanwhile by
   /// this session are already in flight and are skipped (no double send).
   void replayPending() {
-    if (_closed || !options.isEnabled) return;
-    final store = _store;
-    if (store == null) return;
-    final pending = store.readAll();
-    // From here on the queue has been read: what this session persists later
-    // is never replayed by this client, so the ids stop being tracked.
-    final inFlight = Set<String>.of(_persistedThisSession);
-    _replayDone = true;
-    _persistedThisSession.clear();
-    for (final event in pending) {
-      if (inFlight.contains(event.id)) continue;
-      // Records saved by earlier versions may be over the byte budget
-      // (CYDA-40): reduce them now instead of having them rejected and dropped.
-      final payload = PayloadBudget.capEvent(event.payload);
-      final accepted = _worker.perform(() async {
-        final status = await _transport.send(payload, uri: event.uri);
-        _settlePersisted(store, event.id, status);
-      });
-      if (accepted) stats.increment(StatKey.replayed);
-    }
+    _guard('replayPending', () {
+      if (_closed || !options.isEnabled) return;
+      final store = _store;
+      if (store == null) return;
+      final pending = store.readAll();
+      // From here on the queue has been read: what this session persists later
+      // is never replayed by this client, so the ids stop being tracked.
+      final inFlight = Set<String>.of(_persistedThisSession);
+      _replayDone = true;
+      _persistedThisSession.clear();
+      for (final event in pending) {
+        if (inFlight.contains(event.id)) continue;
+        // Records saved by earlier versions may be over the byte budget
+        // (CYDA-40): reduce them now instead of having them rejected and dropped.
+        final payload = PayloadBudget.capEvent(event.payload);
+        final accepted = _worker.perform(() async {
+          final status = await _transport.send(payload, uri: event.uri);
+          _settlePersisted(store, event.id, status);
+        });
+        if (accepted) stats.increment(StatKey.replayed);
+      }
+    });
   }
 
   /// Remembers [id] as already in flight, until the replay has read the queue

@@ -54,7 +54,18 @@ class LogBuffer {
 
   void _ensureTimer() {
     if (_timer != null || flushInterval <= Duration.zero) return;
-    _timer = Timer.periodic(flushInterval, (_) => flush());
+    _timer = Timer.periodic(flushInterval, (_) => _flushOnTimer());
+  }
+
+  /// The periodic flush runs outside any app call: an error in [onFlush] must
+  /// neither reach the app's zone nor kill the timer. The batch already left
+  /// the buffer, so nothing is retried forever.
+  void _flushOnTimer() {
+    try {
+      flush();
+    } on Object {
+      // Telemetry never surfaces errors to the app.
+    }
   }
 
   /// Stops the timer and flushes one last time. Afterwards, [add] is a no-op.

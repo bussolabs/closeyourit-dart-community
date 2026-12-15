@@ -9,25 +9,29 @@ import 'dart:math' as math;
 ///
 /// The backend re-scrubs anyway: this only reduces exposure in transit.
 abstract final class Scrubber {
-  /// Key tokens that are always redacted (substring match, case-insensitive).
-  /// Aligned 1:1 with `Ingest::PiiScrubbing::SENSITIVE_KEY` of the backend
-  /// (PII parity, CYDA-35):
-  ///   pass secret token api_key apikey authorization cookie csrf credit card
-  ///   cvv ssn iban e-mail phone telephone mobile dob birth passport bearer
-  ///   session pin pan
-  /// Substring matching favours over-redaction (privacy by default):
-  /// `pin`/`pan` also redact non-PII columns, a choice preferred to a leak.
-  /// (`passport`/`bearer`/`pan` were already covered by `pass`/`token`/`card`;
-  /// listed anyway for 1:1 parity.) Single source for [sensitiveKey] and
-  /// [_sensitiveAssignment] → they cannot diverge. The shared examples in
-  /// `contracts/scrubbing/v1` lock it to the backend.
-  static const String _keyTokens =
-      r'pass|secret|token|api[_-]?key|apikey|authorization|cookie|csrf|credit|'
-      r'card|cvv|ssn|iban|e[_-]?mail|phone|telephone|mobile|dob|birth|passport|'
-      r'bearer|session|pin|pan';
-
-  /// Keys treated as sensitive (case-insensitive match on part of the name).
-  static final RegExp sensitiveKey = RegExp(_keyTokens, caseSensitive: false);
+  // Rails Ingest::PiiScrubbing.sensitive_name? treats short words separately:
+  // "pan" must not hide a span ID and "pin" must not hide shipping details.
+  static final _longTokens = RegExp(
+    r'pass|secret|token|bearer|api[_-]?key|apikey|authorization|cookie|csrf|'
+    r'session|credit|iban|e[_-]?mail|phone|telephone|mobile|birth|passport|'
+    r'credential|private[_-]?key|access[_-]?key|jwt|card(?:holder|number|num|no)|'
+    r'pin(?:code|number)|userpin',
+    caseSensitive: false,
+  );
+  static const _shortWords = {
+    'pin',
+    'pan',
+    'card',
+    'cvv',
+    'dob',
+    'ssn',
+    'mail',
+    'auth',
+    'otp',
+  };
+  static final _camelBoundary =
+      RegExp(r'([a-z\d])([A-Z])|([A-Z])([A-Z])(?=[a-z])');
+  static final _separator = RegExp('[^a-z]+');
 
   /// HTTP authentication schemes (RFC 7235) recognised in a free-form
   /// message. The value that follows is the credential: it must be redacted
@@ -154,15 +158,14 @@ abstract final class Scrubber {
   /// rule: it keeps the protection this SDK already had on what
   /// [_inlineAssignment] does not see (`password: hunter2`,
   /// `api_key = sk_…`) or only partly hides (`password=a?b`). Same tokens
-  /// as [sensitiveKey]; the key and the separator stay, the value becomes
+  /// as [isSensitiveKey]; the key and the separator stay, the value becomes
   /// [filtered]. The value runs to the first whitespace, punctuation
   /// included (a password can be made of symbols only); an `&` ends it only
   /// when a new `name=` follows, as in a query string. On a value that is
   /// already [filtered] it changes nothing.
-  static final RegExp _sensitiveAssignment = RegExp(
-    '((?:$_keyTokens)' r'[\w-]*)(\s*[=:]\s*)((?:[^\s&]|&(?![\w.\-]+=))+)',
-    caseSensitive: false,
-  );
+  static final _sensitiveAssignment =
+      RegExp(r'(?<![\w.\-])([\w.\-]+)\s*[=:]\s*');
+  static final _assignmentValue = RegExp(r'(?:[^\s&]|&(?![\w.\-]+=))+');
 
   /// Instance units of systemd (`getty@tty1.service`) look like an email
   /// address: their suffix is never taken for a top-level domain.
@@ -216,7 +219,7 @@ abstract final class Scrubber {
   /// Returns a deep copy of [input] with sensitive values redacted, made only
   /// of values `jsonEncode` accepts.
   ///
-  /// A key matching [sensitiveKey] redacts the whole value
+  /// A key matching [isSensitiveKey] redacts the whole value
   /// (even if it is a map/list). Nested Maps and Lists are traversed.
   /// A Map or List already open on the current path becomes [circular]
   /// instead of recursing forever; the same value repeated elsewhere,
@@ -233,7 +236,7 @@ abstract final class Scrubber {
   /// end up with the same text, the first one is kept.
   ///
   /// [filter] adds the keys the app declared sensitive
-  /// (`CloseYourItOptions.filterParameters`) to the built-in [sensitiveKey]
+  /// (`CloseYourItOptions.filterParameters`) to the built-in [isSensitiveKey]
   /// list; without it only the built-in list applies.
   static Map<String, Object?> scrubMap(
     Map<String, Object?> input, {
@@ -241,10 +244,15 @@ abstract final class Scrubber {
   }) =>
       _scrubMap(input, Set<Object>.identity(), 0, filter);
 
-  /// `true` if a value under [key] must be redacted: the key matches the
-  /// built-in [sensitiveKey] list or one of the app's [filter] entries.
-  static bool isSensitiveKey(String key, {KeyFilter filter = KeyFilter.none}) =>
-      sensitiveKey.hasMatch(key) || filter.matches(key);
+  /// App filters may add fields but cannot override the built-in rules.
+  static bool isSensitiveKey(String key, {KeyFilter filter = KeyFilter.none}) {
+    if (_longTokens.hasMatch(key) || filter.matches(key)) return true;
+    final words = key.replaceAllMapped(
+      _camelBoundary,
+      (m) => '${m[1] ?? m[3]}_${m[2] ?? m[4]}',
+    );
+    return words.toLowerCase().split(_separator).any(_shortWords.contains);
+  }
 
   /// [open] holds the **original** Maps, Lists, Sets and `toJson()` objects
   /// on the current path, by identity: the copies made while scrubbing are
@@ -429,19 +437,36 @@ abstract final class Scrubber {
     text = _scrubQuotedValues(text);
     text = text.replaceAllMapped(
       _inlineAssignment,
-      (m) => sensitiveKey.hasMatch(m[1]!) && !_typedValue.hasMatch(m[2]!)
+      (m) => isSensitiveKey(m[1]!) && !_typedValue.hasMatch(m[2]!)
           ? '${m[1]}=$filtered'
           : m[0]!,
     );
-    text = text.replaceAllMapped(
-      _sensitiveAssignment,
-      (m) => _typedValue.hasMatch(m[3]!) ||
-              _typedHeader.matchAsPrefix(text, m.end - m[3]!.length) != null
-          ? m[0]!
-          : '${m[1]}${m[2]}$filtered',
-    );
+    text = _scrubAssignments(text);
     text = text.replaceAll(_authCredential, filtered);
     return text.replaceAll(_emailInText, filtered);
+  }
+
+  // Only consume values for sensitive names. A benign assignment can
+  // contain another assignment inside a URL, and it must still be checked.
+  static String _scrubAssignments(String text) {
+    final out = StringBuffer();
+    var copied = 0;
+    for (final match in _sensitiveAssignment.allMatches(text)) {
+      if (match.start < copied || !isSensitiveKey(match[1]!)) continue;
+      final value = _assignmentValue.matchAsPrefix(text, match.end);
+      if (value == null ||
+          _typedValue.hasMatch(value[0]!) ||
+          _typedHeader.matchAsPrefix(text, match.end) != null) {
+        continue;
+      }
+      out
+        ..write(text.substring(copied, match.end))
+        ..write(filtered);
+      copied = value.end;
+    }
+    if (copied == 0) return text;
+    out.write(text.substring(copied));
+    return out.toString();
   }
 
   /// Backend form 3: under a sensitive key the quoted value — text, block or
@@ -457,7 +482,7 @@ abstract final class Scrubber {
       if (key == null) break;
       out.write(text.substring(position, key.end));
       position = key.end;
-      if (!sensitiveKey.hasMatch(_quotedKeyName(key.name))) continue;
+      if (!isSensitiveKey(_quotedKeyName(key.name))) continue;
 
       final valueEnd = _quotedValueEnd(text, position, key.level);
       if (valueEnd == null) continue;
@@ -580,7 +605,7 @@ abstract final class Scrubber {
   /// tokens, emails or one-time codes: by **default** (`sendPii` false) it is
   /// removed entirely, leaving only `scheme://host/path` — a safe origin and
   /// path. With [sendPii] the query is included but parameters whose key
-  /// matches the shared PII denylist ([sensitiveKey]) are redacted to
+  /// matches the shared PII denylist ([isSensitiveKey]) are redacted to
   /// [filtered], reusing [scrubMap] (no duplicated denylist, CYDA-4); the
   /// app's [filter] entries redact their parameters too.
   ///

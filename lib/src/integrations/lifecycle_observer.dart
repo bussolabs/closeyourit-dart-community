@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 
 import '../client.dart';
+import '../guard.dart';
 
 /// Observes the app lifecycle. Two independent responsibilities:
 ///
@@ -26,19 +27,21 @@ class CloseYourItLifecycleObserver with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (_client.options.captureLifecycleBreadcrumbs && state != _lastState) {
-      _client.addBreadcrumb(
-        message: 'lifecycle: ${state.name}',
-        category: 'app.lifecycle',
-        data: {'state': state.name},
-      );
-    }
+    SdkGuard.run('lifecycle breadcrumb', () {
+      if (_client.options.captureLifecycleBreadcrumbs && state != _lastState) {
+        _client.addBreadcrumb(
+          message: 'lifecycle: ${state.name}',
+          category: 'app.lifecycle',
+          data: {'state': state.name},
+        );
+      }
+    });
     _lastState = state;
 
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached ||
         state == AppLifecycleState.hidden) {
-      unawaited(_client.flush());
+      unawaited(SdkGuard.runAsync('lifecycle flush', () => _client.flush()));
     }
   }
 }

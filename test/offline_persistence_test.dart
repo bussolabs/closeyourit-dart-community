@@ -568,12 +568,14 @@ void main() {
     test('an object with toJson arrives structured, with its token redacted',
         () async {
       final h = _Harness(dir, online: true);
-      h.client.setExtra('auth_state', _Described('ada', 'abc123'));
+      h.client.setExtra('profile', _Described('ada', 'abc123'));
+      h.client.setExtra('auth_state', _Described('hidden', 'abc123'));
       h.client.captureException(StateError('x'));
       await h.client.flush();
 
       final extra = h.bodies.single['extra'] as Map;
-      expect(extra['auth_state'], {'user': 'ada', 'token': '[FILTERED]'});
+      expect(extra['profile'], {'user': 'ada', 'token': '[FILTERED]'});
+      expect(extra['auth_state'], '[FILTERED]');
       expect(jsonEncode(h.bodies.single), isNot(contains('abc123')));
     });
 

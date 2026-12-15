@@ -1,5 +1,6 @@
 import 'breadcrumb.dart';
 import 'breadcrumb_buffer.dart';
+import 'guard.dart';
 import 'scrubber.dart';
 import 'uuid.dart';
 
@@ -61,7 +62,8 @@ class Scope {
   void setTag(String key, String value) => _tags[key] = value;
 
   /// Adds several tags.
-  void setTags(Map<String, String> tags) => _tags.addAll(tags);
+  void setTags(Map<String, String> tags) =>
+      SdkGuard.run('setTags', () => _tags.addAll(tags));
 
   /// Sets a scalar extra value.
   void setExtra(String key, Object? value) => _extra[key] = value;
@@ -87,7 +89,7 @@ class Scope {
   /// logical unit (same tap/screen, until you navigate or clear the
   /// scope) share the same trace_id and stay correlatable. A hand-set
   /// [traceId] is NOT overwritten.
-  String ensureTraceId() => traceId ?? (traceId = _traceIdGenerator());
+  String ensureTraceId() => traceId ?? (traceId = _newTraceId());
 
   /// Starts a new logical correlation unit: generates and stores a new
   /// trace_id. Used by the NavigatorObserver on every navigation — parity with
@@ -97,7 +99,10 @@ class Scope {
   /// rotated: the explicitly correlated flow (e.g. a multi-screen checkout)
   /// survives navigation until it is released.
   String rotateTraceId() =>
-      _traceIdPinned ? ensureTraceId() : (traceId = _traceIdGenerator());
+      _traceIdPinned ? ensureTraceId() : (traceId = _newTraceId());
+
+  String _newTraceId() =>
+      SdkGuard.value('traceId', _traceIdGenerator, () => traceId ?? '');
 
   /// Sets the request context (typically from the Dio interceptor).
   void setRequest(Map<String, Object?>? value) => request = value;
@@ -126,6 +131,11 @@ class Scope {
     required bool sendPii,
     KeyFilter filter = KeyFilter.none,
   }) {
+    return SdkGuard.value(
+        'scope', () => _serialize(sendPii, filter), () => <String, Object?>{});
+  }
+
+  Map<String, Object?> _serialize(bool sendPii, KeyFilter filter) {
     final hash = <String, Object?>{};
 
     final user = _userHash(sendPii: sendPii);

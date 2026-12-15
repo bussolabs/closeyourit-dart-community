@@ -31,14 +31,23 @@ class CloseYourItFrameTimingObserver {
     }
   }
 
+  /// Runs on every frame, outside any app call: nothing may escape it.
   void _onTimings(List<FrameTiming> timings) {
-    for (final timing in timings) {
-      handleFrame(timing.totalSpan.inMicroseconds / 1000.0);
+    try {
+      for (final timing in timings) {
+        handleFrame(timing.totalSpan.inMicroseconds / 1000.0);
+      }
+    } on Object {
+      // Telemetry never surfaces errors to the app.
     }
   }
 
   /// Forwards a frame duration (ms) to the client (testable in isolation).
   void handleFrame(double frameMs) {
-    _client.recordJank(frameMs: frameMs);
+    try {
+      _client.recordJank(frameMs: frameMs);
+    } on Object {
+      // Telemetry never surfaces errors to the app.
+    }
   }
 }

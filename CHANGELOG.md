@@ -5,6 +5,13 @@ versioni [SemVer](https://semver.org/lang/it/).
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-15
+
+### Corretto
+
+- I guasti interni della telemetria non bloccano più l’app o le richieste Dio. I gestori dei crash precedenti ricevono ancora l’errore. Le eccezioni del codice passato a `measure` e `configureScope` continuano a propagarsi (CYDA-36).
+- Il filtro dei dati personali segue le regole del server anche per credenziali, OTP e chiavi private. I campi innocui come `span_id` e `mapping` restano leggibili (CYRA-1142).
+
 ## [0.13.1] - 2026-12-15
 
 ### Corretto

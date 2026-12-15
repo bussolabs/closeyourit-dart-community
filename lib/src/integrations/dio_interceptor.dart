@@ -3,6 +3,7 @@ import 'package:meta/meta.dart';
 
 import '../client.dart';
 import '../close_your_it.dart';
+import '../guard.dart';
 import '../scrubber.dart';
 import '../uuid.dart';
 import 'trace_context.dart';
@@ -52,6 +53,30 @@ class CloseYourItDioInterceptor extends Interceptor {
 
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
+    _guard('dio request', () => _onRequest(options));
+    handler.next(options);
+  }
+
+  @override
+  void onResponse(
+      Response<dynamic> response, ResponseInterceptorHandler handler) {
+    _guard('dio response', () => _onResponse(response));
+    handler.next(response);
+  }
+
+  @override
+  void onError(DioException err, ErrorInterceptorHandler handler) {
+    _guard('dio error', () => _onError(err));
+    handler.next(err);
+  }
+
+  /// Runs the SDK's work on a call through the single guard ([SdkGuard]): if
+  /// it fails, the app's request, response or error still proceeds (CYDA-36).
+  void _guard(String operation, void Function() body) {
+    SdkGuard.run(operation, body, debug: () => _client?.options.debug ?? false);
+  }
+
+  void _onRequest(RequestOptions options) {
     final client = _client;
     if (client != null) {
       final safeUrl = Scrubber.sanitizeUri(options.uri,
@@ -84,7 +109,6 @@ class CloseYourItDioInterceptor extends Interceptor {
         _injectTraceContext(options, client);
       }
     }
-    handler.next(options);
   }
 
   /// Injects W3C `traceparent`/`tracestate` into the outgoing request, so the
@@ -139,9 +163,7 @@ class CloseYourItDioInterceptor extends Interceptor {
     return TraceContext.isValidTraceId(scopeId) ? scopeId : Uuid.v4NoDashes();
   }
 
-  @override
-  void onResponse(
-      Response<dynamic> response, ResponseInterceptorHandler handler) {
+  void _onResponse(Response<dynamic> response) {
     final client = _client;
     if (client != null) {
       final safeUrl = Scrubber.sanitizeUri(response.requestOptions.uri,
@@ -158,11 +180,9 @@ class CloseYourItDioInterceptor extends Interceptor {
       );
     }
     _recordTiming(response.requestOptions);
-    handler.next(response);
   }
 
-  @override
-  void onError(DioException err, ErrorInterceptorHandler handler) {
+  void _onError(DioException err) {
     final client = _client;
     final status = err.response?.statusCode;
     if (client != null) {
@@ -193,7 +213,6 @@ class CloseYourItDioInterceptor extends Interceptor {
       }
     }
     _recordTiming(err.requestOptions);
-    handler.next(err);
   }
 
   /// Key in `RequestOptions.extra` where the call Stopwatch is kept.

@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 
 import 'client.dart';
 import 'configuration.dart';
+import 'guard.dart';
 import 'integrations/connectivity_observer.dart';
 import 'integrations/device_context.dart';
 import 'integrations/flutter_error_integration.dart';
@@ -20,7 +21,9 @@ import 'stats.dart';
 /// Static façade of the CloseYourIt client — the public entry point.
 ///
 /// Mirrors the module methods of `CloseYourIt` (gem). Every method is a
-/// no-op until [init] is called; none of them throws.
+/// no-op until [init] is called; none of them throws: the SDK's work behind
+/// each one goes through the single guard ([SdkGuard], CYDA-36). Only the
+/// app's own code passed to [measure] and [configureScope] can throw back.
 abstract final class CloseYourIt {
   CloseYourIt._();
 
@@ -50,7 +53,14 @@ abstract final class CloseYourIt {
   static Object? get isolateErrorPort => _isolateErrorPort;
 
   /// `true` if initialized and the configuration allows sending.
-  static bool get isEnabled => _client?.options.isEnabled ?? false;
+  static bool get isEnabled {
+    return SdkGuard.value(
+      'isEnabled',
+      () => _client?.options.isEnabled ?? false,
+      () => false,
+      debug: () => _debug,
+    );
+  }
 
   /// Initializes the client with [options].
   ///
@@ -62,6 +72,10 @@ abstract final class CloseYourIt {
   /// also captures unhandled asynchronous errors. [client] allows
   /// injection in tests; [offlineStore] allows injecting the persistent
   /// queue (by default, with `persistOffline`, it is created via path_provider).
+  ///
+  /// The SDK's own start (disk, device, plugins) goes through the guard: if it
+  /// fails, [init] still completes and [appRunner] still starts the app — at
+  /// worst without telemetry (CYDA-36).
   static Future<void> init(
     CloseYourItOptions options, {
     FutureOr<void> Function()? appRunner,
@@ -69,6 +83,50 @@ abstract final class CloseYourIt {
     bool installIntegrations = true,
     DeviceContextProvider? deviceContextProvider,
     OfflineStore? offlineStore,
+  }) async {
+    await SdkGuard.runAsync(
+      'init',
+      () => _start(
+        options,
+        client: client,
+        installIntegrations: installIntegrations,
+        deviceContextProvider: deviceContextProvider,
+        offlineStore: offlineStore,
+      ),
+      debug: () => options.debug,
+    );
+    if (appRunner != null) _runApp(appRunner);
+  }
+
+  /// Starts the app inside a guarded zone that reports its unhandled errors.
+  /// Without a client (the start failed before creating it) the app still
+  /// starts, outside the zone, exactly as it would without the SDK.
+  static void _runApp(FutureOr<void> Function() appRunner) {
+    final instance = _client;
+    if (instance == null) {
+      appRunner();
+      return;
+    }
+    runZonedGuarded(
+      () => appRunner(),
+      (error, stack) {
+        try {
+          instance.captureException(error, stackTrace: stack);
+        } on Object {
+          // The parent zone must see the app crash, never a failure of telemetry.
+          Zone.current.handleUncaughtError(error, stack);
+        }
+      },
+    );
+  }
+
+  /// The SDK's work behind [init], run through the guard.
+  static Future<void> _start(
+    CloseYourItOptions options, {
+    required CloseYourItClient? client,
+    required bool installIntegrations,
+    required DeviceContextProvider? deviceContextProvider,
+    required OfflineStore? offlineStore,
   }) async {
     // Re-init = safe close of the previous client + new initialization (DoD
     // CYDA-12). Without this, a second init would install a second set of
@@ -138,13 +196,6 @@ abstract final class CloseYourIt {
     // Picks up and sends the events persisted by previous boots (crash/offline):
     // after the transport is ready, but without delaying the app start (CYDA-31).
     _scheduleReplay(instance, hasUi: installIntegrations);
-
-    if (appRunner != null) {
-      runZonedGuarded(
-        () => appRunner(),
-        (error, stack) => instance.captureException(error, stackTrace: stack),
-      );
-    }
   }
 
   /// Runs [CloseYourItClient.replayPending] once the app has shown its first
@@ -226,7 +277,8 @@ abstract final class CloseYourIt {
     String level = 'error',
     Map<String, Object?>? contexts,
     List<String> inAppPackages = const [],
-  }) =>
+  }) {
+    _guard('captureException', () {
       _client?.captureException(
         error,
         stackTrace: stackTrace,
@@ -235,10 +287,15 @@ abstract final class CloseYourIt {
         contexts: contexts,
         inAppPackages: inAppPackages,
       );
+    });
+  }
 
   /// Captures a diagnostic message.
-  static void captureMessage(String message, {String level = 'info'}) =>
+  static void captureMessage(String message, {String level = 'info'}) {
+    _guard('captureMessage', () {
       _client?.captureMessage(message, level: level);
+    });
+  }
 
   /// Buffers a structured log.
   static void log(
@@ -246,8 +303,11 @@ abstract final class CloseYourIt {
     String message, {
     String? logger,
     Map<String, Object?>? attributes,
-  }) =>
+  }) {
+    _guard('log', () {
       _client?.log(level, message, logger: logger, attributes: attributes);
+    });
+  }
 
   /// Compatible logger (`debug`/`info`/`warn`/`error`/`fatal`).
   static CloseYourItLogger get logger => CloseYourItLogger(_client);
@@ -261,15 +321,19 @@ abstract final class CloseYourIt {
   /// No-op while usage telemetry is off
   /// ([CloseYourItOptions.usageEnabled], opt-in) or if the credential is the public
   /// DSN — the channel is Bearer-only, like metrics and logs.
-  static void used(String key) => _client?.recordUsage(key);
+  static void used(String key) =>
+      _guard('used', () => _client?.recordUsage(key));
 
   /// Like [used], but declares a **screen** (kind `route`): pass the logical
   /// screen name (`CheckoutScreen`), never the visited path — an
   /// `/orders/42` would carry user data into the symbol table.
   static void usedRoute(String name) =>
-      _client?.recordUsage(name, kind: 'route');
+      _guard('usedRoute', () => _client?.recordUsage(name, kind: 'route'));
 
   /// Measures the duration of [body] (`slow_method` metric if ≥ threshold).
+  ///
+  /// [body] is the app's code: its error reaches the caller unchanged. The
+  /// SDK's own work is guarded inside [CloseYourItClient.measure].
   static Future<T> measure<T>(String label, FutureOr<T> Function() body) {
     final c = _client;
     return c != null ? c.measure(label, body) : Future<T>.sync(body);
@@ -277,33 +341,42 @@ abstract final class CloseYourIt {
 
   /// Sets the user.
   static void setUser(
-          {String? id, String? email, String? ipAddress, String? username}) =>
+      {String? id, String? email, String? ipAddress, String? username}) {
+    _guard('setUser', () {
       _client?.setUser(
           id: id, email: email, ipAddress: ipAddress, username: username);
+    });
+  }
 
   /// Sets a tag.
-  static void setTag(String key, String value) => _client?.setTag(key, value);
+  static void setTag(String key, String value) =>
+      _guard('setTag', () => _client?.setTag(key, value));
 
   /// Adds several tags.
-  static void setTags(Map<String, String> tags) => _client?.setTags(tags);
+  static void setTags(Map<String, String> tags) =>
+      _guard('setTags', () => _client?.setTags(tags));
 
   /// Sets an extra value.
   static void setExtra(String key, Object? value) =>
-      _client?.setExtra(key, value);
+      _guard('setExtra', () => _client?.setExtra(key, value));
 
   /// Sets a named context.
   static void setContext(String key, Map<String, Object?> value) =>
-      _client?.setContext(key, value);
+      _guard('setContext', () => _client?.setContext(key, value));
 
   /// Sets the correlation ID.
-  static void setTraceId(String? id) => _client?.setTraceId(id);
+  static void setTraceId(String? id) =>
+      _guard('setTraceId', () => _client?.setTraceId(id));
 
   /// Runs [fn] on the current scope.
+  ///
+  /// [fn] is the app's code: its error reaches the caller unchanged, like the
+  /// body of [measure].
   static void configureScope(void Function(Scope scope) fn) =>
       _client?.configureScope(fn);
 
   /// Clears the scope.
-  static void clearScope() => _client?.clearScope();
+  static void clearScope() => _guard('clearScope', () => _client?.clearScope());
 
   /// Adds a breadcrumb.
   static void addBreadcrumb({
@@ -312,7 +385,8 @@ abstract final class CloseYourIt {
     String type = 'default',
     String level = 'info',
     Map<String, Object?>? data,
-  }) =>
+  }) {
+    _guard('addBreadcrumb', () {
       _client?.addBreadcrumb(
         message: message,
         category: category,
@@ -320,26 +394,46 @@ abstract final class CloseYourIt {
         level: level,
         data: data,
       );
+    });
+  }
 
   /// Snapshot of the diagnostic counters (flow counts, flat).
-  static Map<String, int> get stats => _client?.stats.toMap() ?? const {};
+  static Map<String, int> get stats {
+    return SdkGuard.value(
+      'stats',
+      () => _client?.stats.toMap() ?? const {},
+      () => const {},
+      debug: () => _debug,
+    );
+  }
 
   /// **Immutable** diagnostics snapshot: the flow counts and the structured
   /// drop reasons ([DropReason]) — a picture that does not change while
   /// telemetry carries on. It contains only enums and integers (no sensitive data).
   /// Empty snapshot if the client is not initialized.
-  static DiagnosticsSnapshot get diagnostics =>
-      _client?.stats.snapshot() ?? DiagnosticsSnapshot.empty();
+  static DiagnosticsSnapshot get diagnostics {
+    return SdkGuard.value(
+      'diagnostics',
+      () => _client?.stats.snapshot() ?? DiagnosticsSnapshot.empty(),
+      DiagnosticsSnapshot.empty,
+      debug: () => _debug,
+    );
+  }
 
   /// Flushes the buffered logs and waits for in-flight sends.
-  static Future<void> flush() => _client?.flush() ?? Future<void>.value();
+  static Future<void> flush() async {
+    await _guardAsync('flush', () async {
+      await _client?.flush();
+    });
+  }
 
   /// Shuts down the client, restores the global handlers and frees resources.
+  /// Every step is guarded on its own: one that fails does not skip the others.
   static Future<void> close() async {
-    _disposeErrorHandlers?.call();
+    _guard('close', () => _disposeErrorHandlers?.call());
     _disposeErrorHandlers = null;
 
-    _disposeIsolateHandler?.call();
+    _guard('close', () => _disposeIsolateHandler?.call());
     _disposeIsolateHandler = null;
     _isolateErrorPort = null;
 
@@ -370,10 +464,22 @@ abstract final class CloseYourIt {
     // The reference must be cleared in any case: even if the client shutdown
     // failed, the façade must not stay attached to an orphan client (so
     // re-init stays a safe close — no dangling resources).
-    try {
+    await _guardAsync('close', () async {
       await _client?.close();
-    } finally {
-      _client = null;
-    }
+    });
+    _client = null;
   }
+
+  /// Runs the SDK's own [body] through the single guard ([SdkGuard]).
+  static void _guard(String operation, void Function() body) =>
+      SdkGuard.run(operation, body, debug: () => _debug);
+
+  /// Like [_guard], for asynchronous work.
+  static Future<void> _guardAsync(
+      String operation, Future<void> Function() body) {
+    return SdkGuard.runAsync(operation, body, debug: () => _debug);
+  }
+
+  /// `true` if the active client asked for debug warnings.
+  static bool get _debug => _client?.options.debug ?? false;
 }

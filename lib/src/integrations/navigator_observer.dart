@@ -1,6 +1,7 @@
 import 'package:flutter/widgets.dart';
 
 import '../client.dart';
+import '../guard.dart';
 import '../close_your_it.dart';
 
 /// go_router/Navigator observer that records navigation as breadcrumbs and
@@ -29,46 +30,54 @@ class CloseYourItNavigatorObserver extends NavigatorObserver {
 
   @override
   void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    _client?.rotateTraceId();
-    _crumb('didPush', route, previousRoute);
-    _current = route;
-    _client?.currentRoute = route.settings.name;
+    SdkGuard.run('navigation didPush', () {
+      _client?.rotateTraceId();
+      _crumb('didPush', route, previousRoute);
+      _current = route;
+      _client?.currentRoute = route.settings.name;
+    });
     super.didPush(route, previousRoute);
   }
 
   @override
   void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    _client?.rotateTraceId();
-    _crumb('didPop', route, previousRoute);
-    _current = previousRoute;
-    _client?.currentRoute = previousRoute?.settings.name;
+    SdkGuard.run('navigation didPop', () {
+      _client?.rotateTraceId();
+      _crumb('didPop', route, previousRoute);
+      _current = previousRoute;
+      _client?.currentRoute = previousRoute?.settings.name;
+    });
     super.didPop(route, previousRoute);
   }
 
   @override
   void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
-    _client?.rotateTraceId();
-    _crumb('didReplace', newRoute, oldRoute);
-    _current = newRoute;
-    _client?.currentRoute = newRoute?.settings.name;
+    SdkGuard.run('navigation didReplace', () {
+      _client?.rotateTraceId();
+      _crumb('didReplace', newRoute, oldRoute);
+      _current = newRoute;
+      _client?.currentRoute = newRoute?.settings.name;
+    });
     super.didReplace(newRoute: newRoute, oldRoute: oldRoute);
   }
 
   @override
   void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    // `didRemove` can also remove the top route (e.g.
-    // `Navigator.removeRoute` of the current screen): then `previousRoute`
-    // becomes visible again → new logical correlation unit, rotate. Removing
-    // a buried route (e.g. `pushAndRemoveUntil`) does not change screen →
-    // no rotation. A hand-set trace still wins (rotateTraceId respects
-    // it).
-    final removedCurrent = identical(route, _current);
-    if (removedCurrent) _client?.rotateTraceId();
-    _crumb('didRemove', route, previousRoute);
-    if (removedCurrent) {
-      _current = previousRoute;
-      _client?.currentRoute = previousRoute?.settings.name;
-    }
+    SdkGuard.run('navigation didRemove', () {
+      // `didRemove` can also remove the top route (e.g.
+      // `Navigator.removeRoute` of the current screen): then `previousRoute`
+      // becomes visible again → new logical correlation unit, rotate. Removing
+      // a buried route (e.g. `pushAndRemoveUntil`) does not change screen →
+      // no rotation. A hand-set trace still wins (rotateTraceId respects
+      // it).
+      final removedCurrent = identical(route, _current);
+      if (removedCurrent) _client?.rotateTraceId();
+      _crumb('didRemove', route, previousRoute);
+      if (removedCurrent) {
+        _current = previousRoute;
+        _client?.currentRoute = previousRoute?.settings.name;
+      }
+    });
     super.didRemove(route, previousRoute);
   }
 

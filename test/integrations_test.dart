@@ -406,6 +406,7 @@ void main() {
       expect(headers.containsKey('Authorization'), isFalse);
     });
 
+    // Query markers must not occur in random event IDs or timestamps.
     test('default: the query does not leak into breadcrumbs (CYDA-8)',
         () async {
       final h = _Harness();
@@ -414,16 +415,16 @@ void main() {
         _FakeAdapter((_) async => ResponseBody.fromString('{}', 200)),
       );
       await dio.get<dynamic>(
-          'https://api.x.it/orders?token=abc&email=a@b.it&code=123456');
+          'https://api.x.it/orders?token=query-marker&email=a@b.it&code=code-marker');
 
       // breadcrumbs (request + response): no query value
       final crumbs =
           h.client.scope.toEventHash(sendPii: false)['breadcrumbs'] as Map;
       final values = crumbs['values'] as List;
       final serialized = jsonEncode(values);
-      expect(serialized.contains('abc'), isFalse);
+      expect(serialized.contains('query-marker'), isFalse);
       expect(serialized.contains('a@b.it'), isFalse);
-      expect(serialized.contains('123456'), isFalse);
+      expect(serialized.contains('code-marker'), isFalse);
       for (final crumb in values) {
         expect(
             ((crumb as Map)['data'] as Map)['url'], 'https://api.x.it/orders');
@@ -438,7 +439,8 @@ void main() {
         _FakeAdapter((_) async => ResponseBody.fromString('{}', 500)),
       );
       try {
-        await dio.get<dynamic>('https://api.x.it/pay?token=abc&cvv=123');
+        await dio
+            .get<dynamic>('https://api.x.it/pay?token=query-marker&cvv=123');
       } on DioException {
         // expected
       }
@@ -446,7 +448,7 @@ void main() {
 
       final body = h.bodies.single as Map;
       final serialized = jsonEncode(body);
-      expect(serialized.contains('abc'), isFalse);
+      expect(serialized.contains('query-marker'), isFalse);
       expect(serialized.contains('cvv=123'), isFalse);
       final response =
           (body['contexts'] as Map)['response'] as Map<String, Object?>;

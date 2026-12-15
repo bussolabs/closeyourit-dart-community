@@ -1,6 +1,7 @@
 import 'package:flutter/widgets.dart';
 
 import '../client.dart';
+import '../guard.dart';
 import '../close_your_it.dart';
 
 /// Rebuild sliding window: records timestamps and tells when the widget has
@@ -64,7 +65,7 @@ class _CloseYourItRebuildProbeState extends State<CloseYourItRebuildProbe> {
 
   @override
   Widget build(BuildContext context) {
-    _track();
+    SdkGuard.run('rebuild', _track);
     return widget.child;
   }
 

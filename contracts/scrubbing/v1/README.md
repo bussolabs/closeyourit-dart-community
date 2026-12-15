@@ -7,7 +7,7 @@ sulla propria pulizia; un risultato diverso fa fallire i suoi controlli.
 ## Fonte canonica
 
 I risultati attesi sono quelli del backend, che è l'autorità sui dati personali:
-`closeyourit-rails`, `app/services/ingest/pii_scrubbing.rb` (`SENSITIVE_KEY` per i nomi di campo,
+`closeyourit-rails`, `app/services/ingest/pii_scrubbing.rb` (`sensitive_name?` per i nomi di campo,
 `scrub_message` per i testi). I testi vengono da `spec/services/ingest/pii_scrubbing_spec.rb`, dove
 il backend li prova già con lo stesso risultato; i pochi casi in più seguono le stesse regole. Il
 commit letto è in `../LOCK.json`.
@@ -19,10 +19,10 @@ contratti, non era disponibile. Quando `closeyourit-docs` lo recepisce, `LOCK.js
 ## Cosa copre
 
 - `fixtures/keys.json` — nomi di campo dei dati strutturati (dati extra, attributi, contesti) e se
-  il loro valore diventa `[FILTERED]`. La regola è quella **comune a errori e log**: la denylist si
-  cerca come parte del nome, quindi anche `span_id` (contiene `pan`) e `mapping` (contiene `pin`)
-  sono nascosti. Il canale delle prestazioni del backend usa una regola più stretta, ancorata al
-  pezzo intero del nome: non è coperta qui.
+  il loro valore diventa `[FILTERED]`. I termini lunghi come `token` valgono anche dentro un nome.
+  Le parole brevi come `pin`, `pan`, `auth` e `otp` contano ai confini di parola, inclusi numeri e
+  cambi di maiuscole. `span_id`, `mapping`, `author` e `shipping` restano leggibili. Le forme
+  compatte comuni come `userpin` e `cardnumber` restano protette.
 - `fixtures/messages.json` — testi liberi (messaggi d'errore e di log) e il testo atteso. Si nasconde
   **il valore**, il nome del campo resta leggibile: `password=hunter2` diventa
   `password=[FILTERED]`, `Authorization: Bearer …` diventa `Authorization: [FILTERED]`, un indirizzo
